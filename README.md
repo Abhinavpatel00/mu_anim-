@@ -136,6 +136,38 @@ Shaders are resolved automatically from `$MU_ANIM_SHADER_DIR`, `./shaders/`, or 
 ./mu_anim
 ```
 
+## Hot reloading `.anim` scripts
+
+`anim_dsl_hot` (and `anim_dsl_watch`) keep the Vulkan context, window and camera
+alive and re-parse the script *in place* whenever it changes, so you get a live
+preview that updates the instant you save — no relaunch, no lost camera angle.
+
+```bash
+# Interactive preview that reloads on every save. Press 'r' to force a reload,
+# or `kill -USR1 <pid>` from another shell:
+./anim_dsl_hot examples/calculus_tangent.anim --watch
+
+# One-shot headless exports still work exactly as before:
+./anim_dsl_hot examples/calculus_tangent.anim --shot frame.png --time 2.0
+./anim_dsl_hot examples/calculus_tangent.anim --video out.mp4
+```
+
+File watching is robust: it watches the **directory** (not the file) and also polls
+mtime, so it catches the atomic rename-saves used by vim, gedit and VS Code — not
+just plain overwrites. A parse error keeps the last good frame on screen and prints
+the error instead of crashing. The current camera viewpoint is preserved across
+reloads.
+
+For long sessions you can run a persistent daemon that holds the GPU open and
+reloads on demand (file save, `--reload`, or SIGUSR1):
+
+```bash
+./anim_dsl_daemon examples/calculus_tangent.anim --daemon
+# later, from any shell:
+./anim_dsl_daemon --reload          # or: kill -USR1 <pid>  |  or just save the file
+./anim_dsl_daemon --quit            # stop the daemon
+```
+
 ### Loops in `.anim` scripts
 
 `for` loops build objects and timeline beats procedurally. Ranges are end-exclusive; `range(n)`, `range(lo, hi)` and `range(lo, hi, step)` are all supported, as are literal ranges (`0..10:2`). Nested loops, `break`, `continue` and compound assignment (`+=`, `-=`, `*=`, `/=`, `%=`) work inside them, including around `play` blocks:

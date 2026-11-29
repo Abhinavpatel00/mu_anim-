@@ -17,6 +17,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <signal.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -26,6 +27,10 @@ extern "C" {
 typedef struct Gpu      Gpu;
 typedef struct Image    Image;
 typedef struct Platform Platform;
+/* AnimScript / AnimScriptOpts live in anim_script.h; forward-declared here so
+ * anim.h can reference them in the hot-reload API without pulling in the DSL. */
+typedef struct AnimScript     AnimScript;
+typedef struct AnimScriptOpts AnimScriptOpts;
 
 enum {
     ANIM_MAX_DEPS        = 8,
@@ -1155,6 +1160,25 @@ bool          anim_export_video(AnimRenderer *r, AnimTimeline *tl, AnimScene *sc
 bool          anim_export_gif(AnimRenderer *r, AnimTimeline *tl, AnimScene *scene, const AnimRenderOpts *opts, const char *gif_path);
 bool          anim_export_sections(AnimRenderer *r, AnimTimeline *tl, AnimScene *scene, const AnimRenderOpts *opts, const char *out_dir);
 void          anim_run_interactive(Platform *platform, Gpu *gpu, AnimRenderer *r, AnimTimeline *tl, AnimScene *scene, AnimRenderOpts opts);
+
+/* Like anim_run_interactive, but reloads the .anim script on demand.
+ *
+ *   - `ptl` / `pscene` / `psc` are double pointers: on a successful reload the
+ *     function swaps in a freshly parsed scene/timeline/script and writes the
+ *     new pointers back through them (the callers' variables are updated too).
+ *   - `script_path` is (re)loaded on every reload.
+ *   - A reload is triggered when:
+ *       * the user presses 'R' in the window, or
+ *       * `reload_flag` (if non-NULL) becomes non-zero. The flag is cleared by
+ *         this function, so it can be poked from a file-watcher thread, a signal
+ *         handler, or a control socket.
+ *   The current camera viewpoint is preserved across reloads, and a parse error
+ *   keeps the previously rendered version on screen instead of crashing. */
+void          anim_run_interactive_hot(Platform *platform, Gpu *gpu, AnimRenderer *r,
+                                       AnimTimeline **ptl, AnimScene **pscene, AnimScript **psc,
+                                       AnimScriptOpts *sopts, AnimRenderOpts opts,
+                                       const char *script_path,
+                                       volatile sig_atomic_t *reload_flag);
 AnimFrameStats anim_renderer_last_stats(const AnimRenderer *r);
 
 #ifdef __cplusplus

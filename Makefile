@@ -66,13 +66,13 @@ threed_demo: build/threed_transitions_showcase.o build/platform.o $(LIB_OBJ) $(G
 anim_dsl: build/anim_dsl_cli.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ)
 	$(CC) $^ -o $@ $(LIBS)
 
-anim_dsl_hot: build/anim_dsl_hot.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ)
+anim_dsl_hot: build/anim_dsl_hot.o build/hot_common.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ)
 	$(CC) $^ -o $@ $(LIBS)
 
-anim_dsl_watch: build/anim_dsl_watch.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ)
+anim_dsl_watch: build/anim_dsl_watch.o build/hot_common.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ)
 	$(CC) $^ -o $@ $(LIBS)
 
-anim_dsl_daemon: build/anim_dsl_daemon.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ)
+anim_dsl_daemon: build/anim_dsl_daemon.o build/hot_common.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ)
 	$(CC) $^ -o $@ $(LIBS) -lpthread
 
 examples: physics_cs_demo graphics_pipeline_demo uniform_circular_motion_demo quaternions_demo noise_viz_demo threed_demo anim_dsl anim_dsl_hot anim_dsl_watch anim_dsl_daemon
@@ -108,6 +108,9 @@ build/anim_dsl_watch.o: examples/anim_dsl_watch.c Makefile | build
 	$(CC) $(CFLAGS) $(WARN) $(INCLUDE) $(DEPEND) -c $< -o $@
 
 build/anim_dsl_daemon.o: anim_dsl_daemon.c Makefile | build
+	$(CC) $(CFLAGS) $(WARN) $(INCLUDE) $(DEPEND) -c $< -o $@
+
+build/hot_common.o: examples/hot_common.c Makefile | build
 	$(CC) $(CFLAGS) $(WARN) $(INCLUDE) $(DEPEND) -c $< -o $@
 
 build/test_anim.o: tests/test_anim.c anim.h anim_script.h Makefile | build
