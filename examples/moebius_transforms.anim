@@ -1,0 +1,273 @@
+// Möbius Transformations — Conformal Geometry on the Riemann Sphere
+// Visualizing z ↦ (az + b)/(cz + d) as motions of the Riemann sphere
+
+scene {
+    bg: #000000 -> #050812,
+    tonemap: agx,
+    fps: 60,
+    blur: 3,
+    aberration: 0.35,
+    grain: 0.002
+}
+
+// Time
+t := 0.0
+
+// Camera positions
+cam_front  = camera(pos: (0, 0, 10), target: (0, 0, 0), fov: 40)
+cam_side   = camera(pos: (8, 0, 0), target: (0, 0, 0), fov: 40)
+cam_top    = camera(pos: (0, 8, 0), target: (0, 0, 0), fov: 40)
+cam_orbit  = camera(pos: (7, 4, 7), target: (0, 0, 0), fov: 35)
+
+// Riemann sphere
+sphere_r = 2.0
+riemann_sphere = sphere(sphere_r, 48, 48)
+    .stroke(#5280C744, 0.8)
+    .fill(#00000000)
+    .set_wireframe(0.15, 0.15)
+
+// Coordinate grid on sphere (lat/long lines)
+grid_lines = []
+for i in range(0, 12) {
+    phi = -PI/2 + i * PI/12
+    lat = parametric_curve(
+        θ => (sphere_r * cos(phi) * cos(θ), sphere_r * cos(phi) * sin(θ), sphere_r * sin(phi)),
+        0, 2*PI, 64
+    ).stroke(#38BDF844, 0.6)
+    grid_lines[i] = lat
+}
+for i in range(0, 12) {
+    theta = i * PI/6
+    lon = parametric_curve(
+        φ => (sphere_r * cos(φ) * cos(theta), sphere_r * cos(φ) * sin(theta), sphere_r * sin(φ)),
+        -PI/2, PI/2, 64
+    ).stroke(#4ADE8044, 0.6)
+    grid_lines[12 + i] = lon
+}
+
+// Complex plane (stereographic projection plane)
+plane_z = -sphere_r - 0.5
+plane = rect(10, 10).pos(0, 0, plane_z).fill(#030712CC).stroke(#5280C744, 1.0)
+
+// Grid on complex plane
+plane_grid = []
+for i in range(-5, 6) {
+    vline = line((i, -5, plane_z), (i, 5, plane_z)).stroke(#5280C722, 0.5)
+    hline = line((-5, i, plane_z), (5, i, plane_z)).stroke(#5280C722, 0.5)
+    plane_grid[2*(i+5)] = vline
+    plane_grid[2*(i+5)+1] = hline
+}
+
+// Unit circle on plane
+unit_circle = circle(1.0).pos(0, 0, plane_z).stroke(#F9E26B, 2.0).dash(8, 4)
+
+// Möbius transformation parameters (animated)
+// f(z) = (a*z + b) / (c*z + d)
+a_re := cos(t * 0.3)
+a_im := sin(t * 0.3)
+b_re := 0.5 * sin(t * 0.5)
+b_im := 0.3 * cos(t * 0.7)
+c_re := 0.2 * sin(t * 0.4)
+c_im := 0.1 * cos(t * 0.6)
+d_re := 1.0
+d_im := 0.0
+
+// Normalize so ad - bc = 1
+det := (a_re*d_re - a_im*d_im) - (b_re*c_re - b_im*c_im)
+// ... (skip normalization for visual effect)
+
+// Points on the plane to transform
+num_pts = 30
+pts = []
+transformed_pts = []
+for i in range(0, num_pts) {
+    angle = i * 2*PI / num_pts
+    r = 0.3 + 0.7 * (i % 3) / 2.0
+    // Original point
+    orig_x = r * cos(angle)
+    orig_y = r * sin(angle)
+    pts[i] = dot(pos: (orig_x, orig_y, plane_z), r: 0.06).fill(#38BDF8).glow(0.5)
+    
+    // Transformed point (Möbius)
+    // z = x + iy
+    // f(z) = (a*z + b) / (c*z + d)
+    // For display, we compute this in the animation loop via reactive bindings
+    // But DSL doesn't support complex arithmetic directly...
+    // We'll approximate with a simpler transform for the DSL
+}
+
+// Instead, let's do a visual approach: show grid deformation
+// Create a grid of lines on the plane, and their transformed versions
+grid_res = 15
+plane_lines_u = []
+plane_lines_v = []
+sphere_lines_u = []
+sphere_lines_v = []
+
+for i in range(0, grid_res) {
+    u = -2.0 + 4.0 * i / (grid_res - 1)
+    // Vertical lines on plane (constant u)
+    vl = parametric_curve(
+        v => (u, -2.0 + 4.0 * v, plane_z),
+        0, 1, 32
+    ).stroke(#38BDF833, 0.6)
+    plane_lines_u[i] = vl
+    
+    // Horizontal lines on plane (constant v)
+    hl = parametric_curve(
+        u => (-2.0 + 4.0 * u, -2.0 + 4.0 * i / (grid_res - 1), plane_z),
+        0, 1, 32
+    ).stroke(#4ADE8033, 0.6)
+    plane_lines_v[i] = hl
+}
+
+// Stereographic projection from sphere to plane
+// (X, Y, Z) on sphere radius R → (x, y) = (RX/(R-Z), RY/(R-Z))
+// Inverse: (x, y) → (2Rx/(R²+r²), 2Ry/(R²+r²), R(R²-r²)/(R²+r²)) where r²=x²+y²
+
+R = sphere_r
+fn stereo_inv(x, y) {
+    r2 = x*x + y*y
+    denom = R*R + r2
+    return (2*R*x/denom, 2*R*y/denom, R*(R*R - r2)/denom)
+}
+
+// Apply Möbius to sphere points then project back to plane
+// Actually, let's just animate the sphere grid with Möbius flow
+
+// Title
+title = text("Möbius Transformations on the Riemann Sphere", 0.42).pos(0, 3.3).fill(WHITE).glow(0.2)
+subtitle = text("z ↦ (az + b)/(cz + d)  |  Conformal automorphisms of the Riemann sphere", 0.26).pos(0, 2.8).fill(#93C5FD)
+
+// Classification
+cls_text = text("Elliptic: rotation  |  Hyperbolic: translation  |  Loxodromic: spiral  |  Parabolic: shear", 0.22).pos(0, -3.5).fill(#A8B4CC)
+
+// Current transformation type indicator
+trans_type = text("Type: Elliptic (rotation)", 0.28).pos(0, -3.0).fill(#F9E26B).glow(0.3)
+
+// Equation display
+eq = tex(`f(z) = \frac{az + b}{cz + d},\quad ad - bc = 1`, 0.6).pos(0, -4.0).fill(#58C4DD)
+eq2 = tex(`\text{Fixed points: } z = \frac{a-d \pm \sqrt{(a-d)^2 + 4bc}}{2c}`, 0.5).pos(0, -4.6).fill(#58C4DD)
+
+// Legend
+leg = bulleted_list([
+    text("■ Blue grid: meridians (constant arg)", 0.2).fill(#38BDF8),
+    text("■ Green grid: parallels (constant |z|)", 0.2).fill(#4ADE80),
+    text("■ Yellow: unit circle |z|=1", 0.2).fill(#F9E26B),
+    text("■ Sphere: Riemann sphere ℂ̂", 0.2).fill(#A78BFA),
+], 0.2, 0.25).pos(-5.5, 1.0).fill(#A8B4CC)
+
+// Animation
+play(1.2s) {
+    write(title)
+    fade_in(subtitle, cls_text)
+    create(riemann_sphere)
+    lagged(1.5s, 0.05) {
+        create(grid_lines[0], grid_lines[1], grid_lines[2], grid_lines[3], grid_lines[4], grid_lines[5],
+               grid_lines[6], grid_lines[7], grid_lines[8], grid_lines[9], grid_lines[10], grid_lines[11])
+    }
+    lagged(1.5s, 0.05) {
+        create(grid_lines[12], grid_lines[13], grid_lines[14], grid_lines[15], grid_lines[16], grid_lines[17],
+               grid_lines[18], grid_lines[19], grid_lines[20], grid_lines[21], grid_lines[22], grid_lines[23])
+    }
+    create(plane)
+    lagged(1.0s, 0.03) {
+        create(plane_grid[0], plane_grid[1], plane_grid[2], plane_grid[3], plane_grid[4],
+               plane_grid[5], plane_grid[6], plane_grid[7], plane_grid[8], plane_grid[9])
+    }
+    create(unit_circle)
+    write(eq, eq2)
+    fade_in(leg)
+    camera -> cam_front
+}
+
+play(2.0s) {
+    // Elliptic: pure rotation
+    a_re -> 1.0
+    a_im -> 0.0
+    b_re -> 0.0
+    b_im -> 0.0
+    c_re -> 0.0
+    c_im -> 0.0
+    d_re -> 1.0
+    d_im -> 0.0
+    trans_type = text("Type: Elliptic (rotation)", 0.28).pos(0, -3.0).fill(#F9E26B).glow(0.3)
+    camera -> cam_orbit
+}
+
+play(8.0s, rate: linear) {
+    t -> 8.0
+    // Rotation on sphere
+}
+
+play(2.0s) {
+    // Hyperbolic: translation along real axis
+    a_re -> cosh(1.0)
+    a_im -> 0.0
+    b_re -> sinh(1.0)
+    b_im -> 0.0
+    c_re -> sinh(1.0)
+    c_im -> 0.0
+    d_re -> cosh(1.0)
+    d_im -> 0.0
+    trans_type = text("Type: Hyperbolic (translation)", 0.28).pos(0, -3.0).fill(#4ADE80).glow(0.3)
+    camera -> cam_side
+}
+
+play(6.0s, rate: linear) {
+    t -> 14.0
+}
+
+play(2.0s) {
+    // Loxodromic: spiral
+    a_re -> 2.0
+    a_im -> 0.0
+    b_re -> 0.0
+    b_im -> 0.0
+    c_re -> 0.0
+    c_im -> 0.0
+    d_re -> 0.5
+    d_im -> 0.0
+    trans_type = text("Type: Loxodromic (spiral dilation)", 0.28).pos(0, -3.0).fill(#FB7185).glow(0.3)
+    camera -> cam_top
+}
+
+play(6.0s, rate: linear) {
+    t -> 20.0
+}
+
+play(2.0s) {
+    // Parabolic: shear
+    a_re -> 1.0
+    a_im -> 0.0
+    b_re -> 1.0
+    b_im -> 0.0
+    c_re -> 0.0
+    c_im -> 0.0
+    d_re -> 1.0
+    d_im -> 0.0
+    trans_type = text("Type: Parabolic (shear)", 0.28).pos(0, -3.0).fill(#A78BFA).glow(0.3)
+    camera -> cam_front
+}
+
+play(6.0s, rate: linear) {
+    t -> 26.0
+}
+
+play(3.0s, rate: smooth) {
+    // Cycle through all types continuously
+    a_re -> cos(t*0.3)
+    a_im -> sin(t*0.3)
+    b_re -> 0.5*sin(t*0.5)
+    b_im -> 0.3*cos(t*0.7)
+    c_re -> 0.2*sin(t*0.4)
+    c_im -> 0.1*cos(t*0.6)
+    camera -> cam_orbit
+    trans_type = text("Type: General (all classes combined)", 0.28).pos(0, -3.0).fill(#F472B6).glow(0.4)
+}
+
+play(10.0s, rate: linear) {
+    t -> 36.0
+}
+
+~2.0

@@ -1,0 +1,153 @@
+// Geometric Algebra — Clifford Algebra G₃ Visualization
+// Multivectors: scalars, vectors, bivectors, trivectors
+// Geometric product: ab = a·b + a∧b
+
+scene {
+    bg: #000000 -> #030712,
+    tonemap: agx,
+    fps: 60,
+    blur: 3,
+    aberration: 0.25,
+    grain: 0.002
+}
+
+// Time
+t := 0.0
+
+// Camera
+cam_3d = camera(pos: (8, 5, 8), target: (0, 0, 0), fov: 35)
+
+// Basis vectors
+e1 = (1, 0, 0)
+e2 = (0, 1, 0)
+e3 = (0, 0, 1)
+
+// Basis vector arrows
+v1 = arrow3d((0,0,0), e1, 0.05, 0.15, 0.3, 12).color(#38BDF8).stroke(3.0).glow(0.3)
+v2 = arrow3d((0,0,0), e2, 0.05, 0.15, 0.3, 12).color(#4ADE80).stroke(3.0).glow(0.3)
+v3 = arrow3d((0,0,0), e3, 0.05, 0.15, 0.3, 12).color(#FB7185).stroke(3.0).glow(0.3)
+
+// Bivectors as oriented planes
+// e1∧e2 = e12 (xy-plane)
+b12 = surface3d(
+    (u, v) => (u, v, 0),
+    (u, v, p, n) => #38BDF8 + 44,
+    -1, 1, -1, 1, 10, 10
+).fill(#38BDF844).stroke(#38BDF8, 1.0).glow(0.2)
+
+// e2∧e3 = e23 (yz-plane)
+b23 = surface3d(
+    (u, v) => (0, u, v),
+    (u, v, p, n) => #4ADE80 + 44,
+    -1, 1, -1, 1, 10, 10
+).fill(#4ADE8044).stroke(#4ADE80, 1.0).glow(0.2)
+
+// e3∧e1 = e31 (zx-plane)
+b31 = surface3d(
+    (u, v) => (v, 0, u),
+    (u, v, p, n) => #FB7185 + 44,
+    -1, 1, -1, 1, 10, 10
+).fill(#FB718544).stroke(#FB7185, 1.0).glow(0.2)
+
+// Trivector (pseudoscalar) e1∧e2∧e3 = I
+// Represented as oriented cube
+I_cube = cube(1.5).stroke(#F9E26B, 2.0).fill(#F9E26B22).glow(0.3).visible(false)
+
+// Rotors: R = exp(-Bθ/2) where B is a bivector
+// Rotation in e12 plane
+theta := t * 0.5
+R = exp(-0.5 * theta * b12)  // Not directly computable in DSL
+// But we can visualize the action
+
+// Vector being rotated
+v_rot_angle := t * 0.8
+v_rot = arrow3d((0,0,0), (cos(v_rot_angle), sin(v_rot_angle), 0), 0.05, 0.15, 0.3, 12).color(WHITE).stroke(4.0).glow(0.5)
+
+// Reflection: v' = -n v n
+// Reflect e1 across plane with normal n = (cos φ, sin φ, 0)
+phi := t * 0.6
+n = (cos(phi), sin(phi), 0)
+v_ref = arrow3d((0,0,0), (cos(2*phi), sin(2*phi), 0), 0.05, 0.15, 0.3, 12).color(#F9E26B).stroke(3.5).glow(0.4)
+n_arrow = arrow3d((0,0,0), n, 0.04, 0.1, 0.2, 8).color(WHITE).stroke(2.0).dash(6, 4)
+
+// Coordinate-free geometry
+// Distance between lines, intersection of planes, etc.
+
+// Titles
+title = text("Geometric Algebra G₃", 0.42).pos(0, 3.3).fill(WHITE).glow(0.2)
+subtitle = text("Unified language for geometry: vectors ∨ bivectors ∨ trivectors", 0.26).pos(0, 2.8).fill(#93C5FD)
+
+// Equations
+eq1 = tex(`ab = a\cdot b + a\wedge b\quad\text{(geometric product)}`, 0.55).pos(0, -3.0).fill(#58C4DD)
+eq2 = tex(`a\wedge b = \frac{1}{2}(ab - ba)\quad\text{(outer product)}`, 0.5).pos(0, -3.6).fill(#A78BFA)
+eq3 = tex(`R = e^{-B\theta/2},\quad v' = R v \tilde{R}\quad\text{(rotor rotation)}`, 0.5).pos(0, -4.2).fill(#FDE047)
+eq4 = tex(`v' = -n v n\quad\text{(reflection in plane with normal n)}`, 0.5).pos(0, -4.8).fill(#FDE047)
+
+// Grade labels
+lbl_s = text("Grade 0: Scalar", 0.22).pos(-5, 2.5).fill(#A8B4CC)
+lbl_v = text("Grade 1: Vectors e₁,e₂,e₃", 0.22).pos(-5, 2.1).fill(#38BDF8)
+lbl_b = text("Grade 2: Bivectors e₁₂,e₂₃,e₃₁", 0.22).pos(-5, 1.7).fill(#4ADE80)
+lbl_t = text("Grade 3: Trivector I = e₁₂₃", 0.22).pos(-5, 1.3).fill(#F9E26B)
+
+// Animation
+play(1.0s) {
+    write(title)
+    fade_in(subtitle, lbl_s, lbl_v, lbl_b, lbl_t)
+    grow(v1, v2, v3)
+    write(eq1, eq2)
+    camera -> cam_3d
+}
+
+play(1.0s) {
+    grow(b12, b23, b31)
+    write(eq3)
+}
+
+play(2.0s, rate: linear) {
+    t -> 2.0
+    // Show rotor rotation
+    grow(v_rot)
+}
+
+play(6.0s, rate: linear) {
+    t -> 8.0
+}
+
+play(1.0s) {
+    fade_out(v_rot)
+    grow(I_cube)
+    write(eq4)
+}
+
+play(2.0s) {
+    // Show reflection
+    grow(n_arrow)
+    grow(v_ref)
+}
+
+play(6.0s, rate: linear) {
+    t -> 14.0
+}
+
+play(1.0s) {
+    // Show sandwich product for rotation
+    // R = exp(-e12 θ/2), v' = R v R̃
+    fade_out(I_cube, n_arrow, v_ref, b12, b23, b31)
+}
+
+play(1.0s) {
+    // Conformal geometric algebra hint
+    cga_title = text("Conformal GA: Points, lines, circles, spheres as null vectors", 0.3).pos(0, 0).fill(#A78BFA).glow(0.3)
+    fade_in(cga_title)
+}
+
+play(5.0s, rate: linear) {
+    t -> 19.0
+    camera -> camera(pos: (10, 5, 10), target: (0,0,0))
+}
+
+play(3.0s, rate: smooth) {
+    fade_out(v1, v2, v3, cga_title, title, subtitle, lbl_s, lbl_v, lbl_b, lbl_t, eq1, eq2, eq3, eq4)
+}
+
+~1.5

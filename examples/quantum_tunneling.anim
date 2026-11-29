@@ -1,0 +1,130 @@
+// Quantum Tunneling — Wave Packet Evolution
+// Time-dependent Schrödinger equation: iħ∂ψ/∂t = -ħ²/2m ∇²ψ + Vψ
+
+scene {
+    bg: #000000 -> #030712,
+    tonemap: agx,
+    fps: 60,
+    blur: 2,
+    aberration: 0.15,
+    grain: 0.001
+}
+
+// Time
+t := 0.0
+
+// Parameters
+hbar = 1.0
+m = 1.0
+k0 = 5.0
+sigma = 0.5
+V0 = 3.0
+barrier_x1 = 2.0
+barrier_x2 = 4.0
+barrier_height = V0 * 0.8
+
+// Simplified probability density
+// Gaussian wave packet moving right, hitting barrier at x=2..4
+rho(x) = exp(-(x + 3 - k0*t/m)^2 / (2 * sigma^2 * (1 + t^2))) * (1 - 0.5 * exp(-(x - 3)^2 / 0.5) * (1 + sin(10*(x - barrier_x1))) * 0.5 * (1 + sin(10*(barrier_x2 - x))))
+
+// Step function using sin (not tanh)
+step(x) = 0.5 + 0.5 * sin(10 * x)
+
+// Real and imaginary parts
+psi_R(x) = (rho(x))^0.5 * cos(k0 * x - 0.5 * k0^2 * t / m + x * 0.1 * t)
+psi_I(x) = (rho(x))^0.5 * sin(k0 * x - 0.5 * k0^2 * t / m + x * 0.1 * t)
+
+// Axes
+ax = axes(x: -6..8:1, y: -1.5..1.5:0.5, size: (10, 3), ticks: true, grid: true).pos(-5, -2).stroke(#738CB88C, 1.0)
+
+// Potential barrier
+barrier = rect(2, barrier_height).pos(3, -2).fill(#FB718544).stroke(#FB7185, 2.0)
+barrier_label = text("V₀", 0.28).pos(3, -2 + barrier_height + 0.3).fill(#FB7185)
+
+// Probability density
+rho_curve = ax.plot(x => rho(x), x: -6..8, samples: 400).stroke(#38BDF8, 2.5).fill(#38BDF822).glow(0.2)
+
+// Real part
+psi_R_curve = ax.plot(x => 0.5 * psi_R(x), x: -6..8, samples: 400).stroke(#FB718566, 1.5).dash(8, 4)
+
+// Imaginary part
+psi_I_curve = ax.plot(x => 0.5 * psi_I(x), x: -6..8, samples: 400).stroke(#4ADE8066, 1.5).dash(8, 4)
+
+// Probability current
+j_curve = ax.plot(x => 0.3 * k0 * rho(x), x: -6..8, samples: 400).stroke(#F9E26B, 1.5).glow(0.3)
+
+// Transmitted/reflected packets (simplified)
+transmitted = ax.plot(x => 0.3 * exp(-(x - 5 - t)^2 / 2) * (0.5 + 0.5 * sin(10*(t - 4))), x: -6..8, samples: 200).stroke(#4ADE80, 2.0).glow(0.3)
+reflected = ax.plot(x => 0.3 * exp(-(x + 3 + t)^2 / 2) * (0.5 + 0.5 * sin(10*(t - 4))), x: -6..8, samples: 200).stroke(#FB7185, 2.0).glow(0.3)
+
+// Energy
+E = 0.5 * k0^2 / m
+E_text = text("E = ħ²k₀²/2m = ", 0.28).pos(-5, 2.5).fill(#FDE047)
+E_val = decimal(E, 2).pos(-3.5, 2.5).fill(#FDE047)
+
+// Titles
+title = text("Quantum Tunneling: Wave Packet vs Barrier", 0.4).pos(0, 3.3).fill(WHITE).glow(0.2)
+subtitle = text("iħ∂ψ/∂t = -ħ²/2m ∇²ψ + V(x)ψ  |  Gaussian packet, rectangular barrier", 0.26).pos(0, 2.8).fill(#93C5FD)
+
+// Equations
+eq1 = tex(`\psi(x,0) = (2\pi\sigma^2)^{-1/4} e^{ik_0 x - x^2/4\sigma^2}`, 0.5).pos(0, -3.0).fill(#58C4DD)
+eq2 = tex(`|\psi(x,t)|^2 \to \text{transmitted} + \text{reflected}`, 0.5).pos(0, -3.6).fill(#A78BFA)
+eq3 = tex(`T = |t|^2 = \left[1 + \frac{V_0^2\sinh^2(\kappa a)}{4E(V_0-E)}\right]^{-1},\quad \kappa = \sqrt{2m(V_0-E)}/\hbar`, 0.4).pos(0, -4.2).fill(#FDE047)
+
+// Legend
+leg = bulleted_list([
+    text("■ Blue: |ψ|² (probability density)", 0.2).fill(#38BDF8),
+    text("■ Red: Re(ψ)", 0.2).fill(#FB718566),
+    text("■ Green: Im(ψ)", 0.2).fill(#4ADE8066),
+    text("■ Yellow: probability current", 0.2).fill(#F9E26B),
+    text("■ Red rect: potential barrier", 0.2).fill(#FB718544),
+], 0.2, 0.25).pos(-5.5, 1.0).fill(#A8B4CC)
+
+// Animation
+play(1.0s) {
+    write(title)
+    fade_in(subtitle, leg)
+    create(ax)
+    create(barrier)
+    fade_in(barrier_label)
+    write(eq1, eq2, eq3)
+    fade_in(E_text)
+}
+
+play(0.5s) {
+    grow(rho_curve)
+    grow(psi_R_curve, psi_I_curve)
+    grow(j_curve)
+}
+
+play(8.0s, rate: linear) {
+    t -> 8.0
+}
+
+play(1.0s) {
+    fade_in(transmitted, reflected)
+}
+
+play(8.0s, rate: linear) {
+    t -> 16.0
+}
+
+play(2.0s) {
+    T = 1 / (1 + V0^2 / (4 * E * (V0 - E)))
+    T_text = text("Transmission T ≈ ", 0.3).pos(0, -3.0).fill(#4ADE80).glow(0.3)
+    T_val = decimal(T, 3).pos(2.5, -3.0).fill(#4ADE80).glow(0.3)
+    R_text = text("Reflection R = ", 0.3).pos(0, -3.5).fill(#FB7185).glow(0.3)
+    R_val = decimal(1-T, 3).pos(2.5, -3.5).fill(#FB7185).glow(0.3)
+    fade_in(T_text, T_val, R_text, R_val)
+}
+
+play(5.0s, rate: linear) {
+    t -> 21.0
+}
+
+play(3.0s, rate: smooth) {
+    fade_out(rho_curve, psi_R_curve, psi_I_curve, j_curve, transmitted, reflected,
+             barrier, barrier_label, ax, title, subtitle, leg, eq1, eq2, eq3, E_text, T_text, R_text)
+}
+
+~1.5

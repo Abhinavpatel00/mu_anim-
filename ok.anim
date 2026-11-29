@@ -1,0 +1,8 @@
+scene {
+    bg: #000000 -> #030712,
+    tonemap: aces,
+    fps: 60,
+    blur: 2,
+    aberration: 0.15,
+    grain: 0.001
+}

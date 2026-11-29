@@ -1,0 +1,177 @@
+// Lie Groups & Algebras — SO(3), SU(2), and Their Representations
+// Continuous symmetries, exponential map, adjoint representation
+
+scene {
+    bg: #000000 -> #030712,
+    tonemap: agx,
+    fps: 60,
+    blur: 3,
+    aberration: 0.3,
+    grain: 0.002
+}
+
+// Time
+t := 0.0
+
+// Camera
+cam_3d = camera(pos: (8, 5, 8), target: (0, 0, 0), fov: 35)
+
+// SO(3): Rotation group
+// Lie algebra so(3): skew-symmetric matrices
+// Basis: J_x, J_y, J_z (angular momentum operators)
+
+// Group manifold: SO(3) ≅ RP³ (ball with antipodal points identified)
+// Visualize as 3-ball of rotation vectors θn, |θ| ≤ π
+
+// Rotation vector
+theta := t * 2.0
+axis = (cos(t * 0.3), sin(t * 0.3), 0.5)
+axis_len = sqrt(axis.x^2 + axis.y^2 + axis.z^2)
+axis = (axis.x/axis_len, axis.y/axis_len, axis.z/axis_len)
+
+// Rotation vector in Lie algebra
+rot_vec = (theta * axis.x, theta * axis.y, theta * axis.z)
+
+// SO(3) ball
+so3_ball = sphere(3.14159, 32, 32).stroke(#5280C744, 0.5).fill(#00000000).set_wireframe(0.15, 0.1)
+
+// Current rotation point in algebra
+alg_pt = dot3d(rot_vec, 0.08).fill(#38BDF8).glow(1.0)
+
+// Exponential map: so(3) → SO(3)
+// Rodrigues' formula: R = I + sinθ K + (1-cosθ) K²
+// where K is cross-product matrix of axis
+
+// Show rotated frame
+R_frame_x = (1, 0, 0)  // rotated
+R_frame_y = (0, 1, 0)
+R_frame_z = (0, 0, 1)
+
+// Apply rotation (simplified for DSL)
+ca = cos(theta)
+sa = sin(theta)
+ux = axis.x
+uy = axis.y
+uz = axis.z
+
+Rxx = ca + ux*ux*(1-ca)
+Rxy = ux*uy*(1-ca) - uz*sa
+Rxz = ux*uz*(1-ca) + uy*sa
+
+Ryx = uy*ux*(1-ca) + uz*sa
+Ryy = ca + uy*uy*(1-ca)
+Ryz = uy*uz*(1-ca) - ux*sa
+
+Rzx = uz*ux*(1-ca) - uy*sa
+Rzy = uz*uy*(1-ca) + ux*sa
+Rzz = ca + uz*uz*(1-ca)
+
+Rx = (Rxx, Ryx, Rzx)
+Ry = (Rxy, Ryy, Rzy)
+Rz = (Rxz, Ryz, Rzz)
+
+// Rotated basis
+b1 = arrow3d((0,0,0), (3*Rx.x, 3*Rx.y, 3*Rx.z), 0.05, 0.15, 0.3, 12).color(#38BDF8).stroke(3.0).glow(0.3)
+b2 = arrow3d((0,0,0), (3*Ry.x, 3*Ry.y, 3*Ry.z), 0.05, 0.15, 0.3, 12).color(#4ADE80).stroke(3.0).glow(0.3)
+b3 = arrow3d((0,0,0), (3*Rz.x, 3*Rz.y, 3*Rz.z), 0.05, 0.15, 0.3, 12).color(#FB7185).stroke(3.0).glow(0.3)
+
+// SU(2) double cover: S³
+// Unit quaternions q = cos(θ/2) + sin(θ/2)(u_x i + u_y j + u_z k)
+// Map to SO(3): q ↦ R(q)
+
+// Quaternion
+q_w = cos(theta / 2)
+q_x = sin(theta / 2) * ux
+q_y = sin(theta / 2) * uy
+q_z = sin(theta / 2) * uz
+
+// SU(2) as 3-sphere (stereographically projected)
+su2_sphere = sphere(3.0, 32, 32).stroke(#A78BFA44, 0.5).fill(#00000000).set_wireframe(0.15, 0.1).visible(false)
+
+// Quaternion point on S³ (projected to R³)
+quat_pt = (2*q_x/(1+q_w), 2*q_y/(1+q_w), 2*q_z/(1+q_w))
+quat_dot = dot3d((quat_pt.x * 2, quat_pt.y * 2, quat_pt.z * 2), 0.08).fill(#A78BFA).glow(1.0).visible(false)
+
+// Adjoint action: Ad_g(X) = g X g⁻¹
+// For SO(3), adjoint = rotation itself
+// For SU(2), adjoint on su(2) ≅ so(3)
+
+// Lie bracket [X,Y] = XY - YX
+// so(3): [J_i, J_j] = ε_{ijk} J_k
+
+// Root system visualization (weights of representations)
+weights = []
+// Adjoint rep of so(3): weights at ±1, 0
+weights[0] = (1, 0, 0)
+weights[1] = (-1, 0, 0)
+weights[2] = (0, 1, 0)
+weights[3] = (0, -1, 0)
+weights[4] = (0, 0, 1)
+weights[5] = (0, 0, -1)
+
+weight_dots = []
+for i in range(0, 6) {
+    w = weights[i]
+    weight_dots[i] = dot3d((w.x * 2, w.y * 2, w.z * 2), 0.1).fill(#F9E26B).glow(0.5).visible(false)
+}
+
+// Titles
+title = text("Lie Groups: SO(3), SU(2) & Lie Algebras", 0.4).pos(0, 3.3).fill(WHITE).glow(0.2)
+subtitle = text("Exponential map, double cover, adjoint representation", 0.26).pos(0, 2.8).fill(#93C5FD)
+
+// Equations
+eq1 = tex(`\mathfrak{so}(3):\ [J_i, J_j] = \epsilon_{ijk} J_k`, 0.55).pos(0, -3.0).fill(#58C4DD)
+eq2 = tex(`\exp: \mathfrak{so}(3) \to SO(3),\quad R = I + \sin\theta K + (1-\cos\theta)K^2`, 0.5).pos(0, -3.6).fill(#A78BFA)
+eq3 = tex(`SU(2) \xrightarrow{2:1} SO(3),\quad q = \cos\frac{\theta}{2} + \sin\frac{\theta}{2}\,\mathbf{u}\cdot\mathbf{\sigma}`, 0.5).pos(0, -4.2).fill(#FDE047)
+eq4 = tex(`\text{Ad}_g(X) = g X g^{-1},\quad \text{ad}_X(Y) = [X,Y]`, 0.5).pos(0, -4.8).fill(#FDE047)
+
+// Legend
+leg = bulleted_list([
+    text("■ Blue: SO(3) rotation frame", 0.2).fill(#38BDF8),
+    text("■ Cyan: SU(2) quaternion", 0.2).fill(#A78BFA),
+    text("■ Yellow: root system / weights", 0.2).fill(#F9E26B),
+    text("■ Sphere: group manifold", 0.2).fill(#5280C788),
+], 0.2, 0.25).pos(-5.5, 1.5).fill(#A8B4CC)
+
+// Animation
+play(1.0s) {
+    write(title)
+    fade_in(subtitle, leg)
+    create(so3_ball)
+    grow(alg_pt)
+    grow(b1, b2, b3)
+    write(eq1, eq2)
+    camera -> cam_3d
+}
+
+play(8.0s, rate: linear) {
+    t -> 8.0
+}
+
+play(1.0s) {
+    write(eq3)
+    fade_in(su2_sphere, quat_dot)
+}
+
+play(8.0s, rate: linear) {
+    t -> 16.0
+}
+
+play(1.0s) {
+    write(eq4)
+    lagged(2.0s, 0.15) {
+        grow(weight_dots[0], weight_dots[1], weight_dots[2], weight_dots[3], weight_dots[4], weight_dots[5])
+    }
+}
+
+play(8.0s, rate: linear) {
+    t -> 24.0
+}
+
+play(3.0s, rate: smooth) {
+    fade_out(so3_ball, alg_pt, b1, b2, b3, su2_sphere, quat_dot,
+             weight_dots[0], weight_dots[1], weight_dots[2], weight_dots[3], weight_dots[4], weight_dots[5],
+             title, subtitle, leg, eq1, eq2, eq3, eq4)
+}
+
+~1.5

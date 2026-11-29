@@ -1,0 +1,188 @@
+// 3D Surface Gallery — Parametric Surfaces with PBR Rendering
+// Showcasing mu_anim's Z-buffered 3D surfaces with Cook-Torrance GGX lighting
+
+scene {
+    bg: #000000 -> #030712,
+    tonemap: agx,
+    fps: 60,
+    blur: 3,
+    aberration: 0.3,
+    grain: 0.002
+}
+
+// Camera
+cam_start = camera(pos: (0, 0, 12), target: (0, 0, 0), fov: 35)
+cam_orbit = camera(pos: (8, 5, 8), target: (0, 0, 0), fov: 35)
+cam_close = camera(pos: (0, 0, 6), target: (0, 0, 0), fov: 50)
+
+// Time
+t := 0.0
+
+// Surface 1: Enneper's surface (minimal surface)
+enneper = surface3d(
+    (u, v) => (u - u^3/3 + u*v^2, v - v^3/3 + v*u^2, u^2 - v^2),
+    (u, v, p, n) => {
+        // Color by mean curvature / normal
+        h = (n.z + 1.0) * 0.5
+        return mix(#38BDF8, #F9E26B, h)
+    },
+    -2.0, 2.0, -2.0, 2.0, 50, 50
+).stroke(#5280C744, 0.5).set_wireframe(0.15, 0.2).visible(false)
+
+// Surface 2: Klein bottle (immersed)
+klein = surface3d(
+    (u, v) => {
+        u2 = u * 2 * 3.14159
+        v2 = v * 2 * 3.14159
+        r = 4 * (1 - cos(u2)/2)
+        x = r * cos(u2) + 6 * sin(u2) * (1 + cos(v2))
+        y = 16 * sin(u2) + r * sin(u2) * cos(v2)
+        z = 13 * cos(u2) + r * sin(v2)
+        return (x * 0.15, y * 0.15, z * 0.15)
+    },
+    (u, v, p, n) => {
+        h = (sin(u * 4 * 3.14159) + 1) * 0.5
+        return mix(#FB7185, #A78BFA, h)
+    },
+    0, 1, 0, 1, 60, 40
+).stroke(#5280C744, 0.5).set_wireframe(0.15, 0.15).visible(false)
+
+// Surface 3: Boy's surface (real projective plane)
+boys = surface3d(
+    (u, v) => {
+        u2 = u * 2 * 3.14159
+        v2 = v * 3.14159
+        x = cos(u2) * sin(v2)
+        y = sin(u2) * sin(v2)
+        z = cos(v2)
+        // Boy's surface parametrization
+        x = x * (1 + 0.5 * cos(u2))
+        y = y * (1 + 0.5 * cos(u2))
+        z = z * 0.5
+        return (x * 2.5, y * 2.5, z * 2.5)
+    },
+    (u, v, p, n) => mix(#4ADE80, #22D3EE, v),
+    0, 1, 0, 1, 50, 30
+).stroke(#5280C744, 0.5).set_wireframe(0.15, 0.2).visible(false)
+
+// Surface 4: Torus (with varying parameters)
+torus_u := 3.0
+torus_v := 1.0
+torus = torus(torus_u, torus_v, 48, 32).stroke(#5280C744, 0.5).fill(#38BDF811).set_wireframe(0.1, 0.15).visible(false)
+
+// Surface 5: Sphere with texture
+sphere_obj = sphere(2.0, 48, 48).stroke(#5280C744, 0.5).fill(#4ADE8011).set_wireframe(0.1, 0.15).visible(false)
+
+// Surface 6: Parametric curves on sphere
+// Spherical spiral
+spiral = parametric_curve(
+    t => (2 * cos(t) * sin(0.5 * t), 2 * sin(t) * sin(0.5 * t), 2 * cos(0.5 * t)),
+    0, 4 * 3.14159, 200
+).stroke(#F9E26B, 2.5).glow(0.3).visible(false)
+
+// Viviani's curve (intersection of sphere and cylinder)
+viviani = parametric_curve(
+    t => (2 * cos(t)^2, 2 * cos(t) * sin(t), 2 * sin(t)),
+    0, 2 * 3.14159, 200
+).stroke(#FB7185, 2.5).glow(0.3).visible(false)
+
+// Axes
+axes3d_obj = axes3d(5.0, 5.0, 5.0).stroke(#738CB88C, 1.0).visible(false)
+
+// Titles
+titles = [
+    text("Enneper's Minimal Surface", 0.38).pos(0, 3.2).fill(WHITE).glow(0.2).visible(false),
+    text("Klein Bottle (Immersed)", 0.38).pos(0, 3.2).fill(WHITE).glow(0.2).visible(false),
+    text("Boy's Surface (RP²)", 0.38).pos(0, 3.2).fill(WHITE).glow(0.2).visible(false),
+    text("Torus (Deforming)", 0.38).pos(0, 3.2).fill(WHITE).glow(0.2).visible(false),
+    text("Sphere & Spherical Curves", 0.38).pos(0, 3.2).fill(WHITE).glow(0.2).visible(false),
+]
+
+// Equations
+eqs = [
+    tex(`x = u - u^3/3 + uv^2,  y = v - v^3/3 + vu^2,  z = u^2 - v^2`, 0.45).pos(0, -3.5).fill(#38BDF8).visible(false),
+    tex(`Klein\ bottle:\ (x,y,z)\ from\ trigonometric\ immersion`, 0.45).pos(0, -3.5).fill(#FB7185).visible(false),
+    tex(`Boy's\ surface:\ RP^2\ immersed\ in\ R^3`, 0.45).pos(0, -3.5).fill(#4ADE80).visible(false),
+    tex(`Torus:\ x = (R+r\cos v)\cos u,  y = (R+r\cos v)\sin u,  z = r\sin v`, 0.45).pos(0, -3.5).fill(#F9E26B).visible(false),
+    tex(`Spherical\ spiral:\ r(t) = (\cos t\sin(t/2),\ \sin t\sin(t/2),\ \cos(t/2))`, 0.45).pos(0, -3.5).fill(#A78BFA).visible(false),
+]
+
+// Lighting
+light_pos = (5.0, 5.0, 10.0)
+
+// Animation sequence
+play(1.0s) {
+    create(axes3d_obj)
+    write(titles[0])
+    grow(enneper)
+    fade_in(eqs[0])
+    camera -> cam_start
+    // Add light
+}
+
+play(6.0s, rate: linear) {
+    t -> 6.0
+    camera -> cam_orbit
+}
+
+play(1.5s, rate: smooth) {
+    fade_out(enneper, titles[0], eqs[0])
+    write(titles[1])
+    grow(klein)
+    fade_in(eqs[1])
+}
+
+play(6.0s, rate: linear) {
+    t -> 12.0
+}
+
+play(1.5s, rate: smooth) {
+    fade_out(klein, titles[1], eqs[1])
+    write(titles[2])
+    grow(boys)
+    fade_in(eqs[2])
+}
+
+play(6.0s, rate: linear) {
+    t -> 18.0
+}
+
+play(1.5s, rate: smooth) {
+    fade_out(boys, titles[2], eqs[2])
+    write(titles[3])
+    grow(torus)
+    fade_in(eqs[3])
+}
+
+play(4.0s, rate: linear) {
+    torus_u -> 4.0
+    torus_v -> 0.5
+    t -> 22.0
+}
+
+play(4.0s, rate: linear) {
+    torus_u -> 2.0
+    torus_v -> 0.8
+    t -> 26.0
+}
+
+play(1.5s, rate: smooth) {
+    fade_out(torus, titles[3], eqs[3])
+    write(titles[4])
+    grow(sphere_obj)
+    grow(spiral)
+    grow(viviani)
+    fade_in(eqs[4])
+}
+
+play(8.0s, rate: linear) {
+    t -> 34.0
+    camera -> cam_close
+}
+
+play(3.0s, rate: smooth) {
+    fade_out(sphere_obj, spiral, viviani, titles[4], eqs[4], axes3d_obj)
+    camera -> cam_start
+}
+
+~2.0

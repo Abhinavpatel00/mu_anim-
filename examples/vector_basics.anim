@@ -1,0 +1,262 @@
+// Vector Basics — From Walking to Spanning Planes
+// Educational animation: vectors as displacements, addition, linear combinations
+
+scene {
+    bg: #000000 -> #030712,
+    tonemap: agx,
+    fps: 60,
+    blur: 2,
+    aberration: 0.15,
+    grain: 0.001
+}
+
+// ============================================================
+// TIME TRACKERS
+// ============================================================
+t := 0.0           // Main timeline
+
+// ============================================================
+// VECTOR DEFINITIONS
+// ============================================================
+v1 = (2.0, 1.0)    // First basis vector
+v2 = (-1.0, 2.0)   // Second basis vector (not parallel to v1)
+O = (0.0, 0.0)     // Origin
+
+// Sum
+sum = (v1.x + v2.x, v1.y + v2.y)
+
+// ============================================================
+// PHASE 0: Vector as a Walk (Displacement)
+// ============================================================
+walk_t := 0.0
+walker_x := v1.x * walk_t
+walker_y := v1.y * walk_t
+
+v1_arrow = arrow(O, (v1.x, v1.y)).color(#38BDF8).stroke(4.0).glow(0.3)
+v1_label = text("v₁ = (2, 1)", 0.3).pos(v1.x + 0.3, v1.y + 0.2).fill(#38BDF8)
+walker = dot(pos: (walker_x, walker_y), r: 0.15).fill(#F9E26B).glow(1.0)
+walk_path = traced_path(walker, #F9E26B, 2.0, 60)
+start_dot = dot(pos: O, r: 0.1).fill(#4ADE80).glow(0.5)
+start_label = text("Start", 0.25).pos(-0.5, -0.5).fill(#4ADE80)
+walk_text = text("Vector = displacement (a walk)", 0.35).pos(0, 3.0).fill(WHITE).glow(0.2)
+walk_eq = tex(`\vec{v} = \begin{pmatrix} 2 \\ 1 \end{pmatrix}`, 0.6).pos(-4, 2.0).fill(#38BDF8)
+
+// ============================================================
+// PHASE 1: Vector Addition (Tip-to-Tail)
+// ============================================================
+v2_arrow = arrow(O, (v2.x, v2.y)).color(#FB7185).stroke(4.0).glow(0.3)
+v2_label = text("v₂ = (-1, 2)", 0.3).pos(v2.x - 1.2, v2.y + 0.2).fill(#FB7185)
+v2_tip = arrow((v1.x, v1.y), sum).color(#FB7185).stroke(3.0).dash(8, 4).glow(0.2)
+sum_arrow = arrow(O, sum).color(#F9E26B).stroke(5.0).glow(0.5)
+sum_label = text("v₁ + v₂ = (1, 3)", 0.3).pos(sum.x + 0.3, sum.y + 0.3).fill(#F9E26B)
+add_text = text("Vector addition: tip-to-tail", 0.35).pos(0, 3.0).fill(WHITE).glow(0.2)
+add_eq = tex(`\vec{v}_1 + \vec{v}_2 = \begin{pmatrix} 1 \\ 3 \end{pmatrix}`, 0.6).pos(-4, 2.0).fill(#F9E26B)
+
+// ============================================================
+// PHASE 2: Linear Combinations (Scaling + Adding)
+// ============================================================
+a := 0.0
+b := 0.0
+combo_x := a * v1.x + b * v2.x
+combo_y := a * v1.y + b * v2.y
+
+a_v1 = arrow(O, (a * v1.x, a * v1.y)).color(#38BDF8).stroke(3.0)
+b_v2 = arrow(O, (b * v2.x, b * v2.y)).color(#FB7185).stroke(3.0)
+b_v2_trans = arrow((a * v1.x, a * v1.y), (combo_x, combo_y)).color(#FB7185).stroke(2.5).dash(6, 4)
+combo_arrow = arrow(O, (combo_x, combo_y)).color(#A78BFA).stroke(4.0).glow(0.4)
+
+combo_text = text("Linear combination: a·v₁ + b·v₂", 0.35).pos(0, 3.0).fill(WHITE).glow(0.2)
+combo_eq = tex(`a\vec{v}_1 + b\vec{v}_2 = a\begin{pmatrix}2\\1\end{pmatrix} + b\begin{pmatrix}-1\\2\end{pmatrix}`, 0.5).pos(-4, 2.0).fill(#A78BFA)
+
+a_text = text("a = ", 0.3).pos(-5, -3.0).fill(#38BDF8)
+a_val = decimal(a, 1).pos(-4.3, -3.0).fill(#38BDF8)
+b_text = text("b = ", 0.3).pos(-2, -3.0).fill(#FB7185)
+b_val = decimal(b, 1).pos(-1.3, -3.0).fill(#FB7185)
+
+// ============================================================
+// PHASE 3: Spanning the Plane - Parallelogram
+// ============================================================
+span_para = polygon(
+    O,
+    (3*v1.x, 3*v1.y),
+    (3*v1.x + 3*v2.x, 3*v1.y + 3*v2.y),
+    (3*v2.x, 3*v2.y)
+).fill(#A78BFA22).stroke(#A78BFA, 2.0)
+
+span_text = text("Two independent vectors span the entire plane", 0.35).pos(0, 3.0).fill(WHITE).glow(0.2)
+span_eq = tex(`\text{Span}\{\vec{v}_1, \vec{v}_2\} = \{a\vec{v}_1 + b\vec{v}_2 \mid a,b \in \mathbb{R}\} = \mathbb{R}^2`, 0.5).pos(0, -3.5).fill(#A78BFA)
+basis_text = text("v₁, v₂ form a BASIS for ℝ²", 0.3).pos(0, -4.2).fill(#FDE047).glow(0.3)
+
+// ============================================================
+// PHASE 4: Coordinates in a Basis
+// ============================================================
+coord_a := 1.5
+coord_b := 0.5
+point_x := coord_a * v1.x + coord_b * v2.x
+point_y := coord_a * v1.y + coord_b * v2.y
+
+coord_point = dot(pos: (point_x, point_y), r: 0.12).fill(WHITE).glow(1.0)
+coord_v1 = arrow(O, (coord_a * v1.x, coord_a * v1.y)).color(#38BDF8).stroke(3.0)
+coord_v2_t = arrow((coord_a * v1.x, coord_a * v1.y), (point_x, point_y)).color(#FB7185).stroke(3.0).dash(6, 4)
+coord_label = text("(1.5, 0.5) in basis {v₁, v₂}", 0.3).pos(point_x + 0.5, point_y + 0.3).fill(WHITE)
+coord_text = text("Every point has UNIQUE coordinates in a basis", 0.35).pos(0, 3.0).fill(WHITE).glow(0.2)
+coord_eq = tex(`\vec{p} = 1.5\vec{v}_1 + 0.5\vec{v}_2 \quad\Leftrightarrow\quad [\vec{p}]_{\mathcal{B}} = \begin{pmatrix}1.5 \\ 0.5\end{pmatrix}`, 0.5).pos(0, -3.5).fill(#FDE047)
+
+// ============================================================
+// PHASE 5: Linear Transformation (Matrix)
+// ============================================================
+trans_v1_x := 2.0 * v1.x
+trans_v1_y := 0.5 * v1.y
+trans_v2_x := 2.0 * v2.x
+trans_v2_y := 0.5 * v2.y
+
+trans_v1 = arrow(O, (trans_v1_x, trans_v1_y)).color(#38BDF8).stroke(3.0).glow(0.3)
+trans_v2 = arrow(O, (trans_v2_x, trans_v2_y)).color(#FB7185).stroke(3.0).glow(0.3)
+
+trans_sum_x := trans_v1_x + trans_v2_x
+trans_sum_y := trans_v1_y + trans_v2_y
+trans_sum = arrow(O, (trans_sum_x, trans_sum_y)).color(#F9E26B).stroke(4.0).glow(0.4)
+
+transform_text = text("Linear transformation: A(v₁) and A(v₂)", 0.35).pos(0, 3.0).fill(WHITE).glow(0.2)
+transform_eq = tex(`A = \begin{pmatrix}2 & 0 \\ 0 & 0.5\end{pmatrix},\quad A(a\vec{v}_1 + b\vec{v}_2) = a A\vec{v}_1 + b A\vec{v}_2`, 0.5).pos(0, -3.5).fill(#58C4DD)
+
+// ============================================================
+// AXES
+// ============================================================
+ax = axes(x: -5..5:1, y: -4..4:1, size: (10, 8), ticks: true, grid: true).pos(0, 0).stroke(#738CB844, 0.8)
+
+// ============================================================
+// ANIMATION SEQUENCE
+// ============================================================
+
+// ---- PHASE 0: Vector as walk ----
+play(1.0s) {
+    write(walk_text)
+    create(ax)
+    grow(v1_arrow)
+    fade_in(v1_label, walk_eq)
+    grow(start_dot)
+    fade_in(start_label)
+}
+
+play(2.0s) {
+    grow(walker)
+    show(walk_path)
+    walk_t -> 1.0
+}
+
+play(1.0s) {
+    fade_out(walker, walk_path, walk_text, walk_eq)
+}
+
+// ---- PHASE 1: Vector addition ----
+play(1.0s) {
+    write(add_text)
+    grow(v1_arrow, v2_arrow)
+    fade_in(v1_label, v2_label, add_eq)
+}
+
+play(1.5s) {
+    grow(v2_tip)
+    grow(sum_arrow)
+    fade_in(sum_label)
+}
+
+play(1.0s) {
+    fade_out(v2_tip, sum_arrow, sum_label, add_text, add_eq)
+}
+
+// ---- PHASE 2: Linear combinations ----
+play(1.0s) {
+    write(combo_text)
+    fade_in(combo_eq, a_text, a_val, b_text, b_val)
+    grow(a_v1, b_v2)
+}
+
+play(2.0s) {
+    a -> 1.5
+    b -> 0.5
+    grow(b_v2_trans, combo_arrow)
+}
+
+play(1.5s) {
+    a -> -1.0
+    b -> 2.0
+}
+
+play(2.0s) {
+    a -> 0.0
+    b -> 0.0
+    fade_out(combo_text, combo_eq, a_text, a_val, b_text, b_val)
+    fade_out(a_v1, b_v2, b_v2_trans, combo_arrow)
+}
+
+// ---- PHASE 3: Spanning the plane ----
+play(1.0s) {
+    write(span_text)
+    fade_in(span_eq)
+    grow(span_para)
+    fade_in(basis_text)
+}
+
+play(2.0s) {
+    // Just show the filled parallelogram
+}
+
+play(1.5s) {
+    fade_out(span_text, span_eq, span_para, basis_text)
+}
+
+// ---- PHASE 4: Coordinates in basis ----
+play(1.0s) {
+    write(coord_text)
+    fade_in(coord_eq)
+    grow(coord_v1)
+    grow(coord_v2_t)
+    grow(coord_point)
+    fade_in(coord_label)
+}
+
+play(2.0s) {
+    coord_a -> -1.0
+    coord_b -> 2.0
+}
+
+play(2.0s) {
+    coord_a -> 0.5
+    coord_b -> -1.5
+}
+
+play(1.0s) {
+    fade_out(coord_text, coord_eq, coord_v1, coord_v2_t, coord_point, coord_label)
+}
+
+// ---- PHASE 5: Linear transformation ----
+play(1.0s) {
+    write(transform_text)
+    fade_in(transform_eq)
+    grow(v1_arrow, v2_arrow)
+    fade_in(v1_label, v2_label)
+}
+
+play(2.0s) {
+    grow(trans_v1, trans_v2)
+    grow(trans_sum)
+}
+
+play(2.0s) {
+    a -> 1.0
+    b -> 1.0
+}
+
+play(2.0s) {
+    a -> 2.0
+    b -> -1.0
+}
+
+play(2.0s, rate: smooth) {
+    fade_out(transform_text, transform_eq, v1_arrow, v2_arrow, trans_v1, trans_v2, trans_sum,
+             v1_label, v2_label, sum_arrow, sum_label)
+}
+
+~2.0

@@ -1,0 +1,110 @@
+// 2D Navier-Stokes Fluid Simulation — Vorticity Formulation
+// ω_t + u·∇ω = ν∇²ω  |  Incompressible flow with passive tracers
+
+scene {
+    bg: #000000 -> #030712,
+    tonemap: agx,
+    fps: 60,
+    blur: 2,
+    aberration: 0.15,
+    grain: 0.001
+}
+
+// Time
+t := 0.0
+
+// Domain
+Lx = 8.0
+Ly = 6.0
+nu = 0.01  // viscosity
+
+// Vortex positions (orbiting each other)
+v1_x := -2.0 + 1.5 * cos(t * 0.5)
+v1_y := 0.0 + 1.5 * sin(t * 0.5)
+v2_x := 2.0 - 1.5 * cos(t * 0.5)
+v2_y := 0.0 - 1.5 * sin(t * 0.5)
+
+// Velocity field approximation
+u_vel(x, y) = - (v1_y - y) * 3.0 / ((x - v1_x)^2 + (y - v1_y)^2 + 0.1) + (v2_y - y) * 3.0 / ((x - v2_x)^2 + (y - v2_y)^2 + 0.1) + 0.2 * cos(x * 0.5) * cos(y * 0.5) * exp(-t * 0.1)
+v_vel(x, y) = (v1_x - x) * 3.0 / ((x - v1_x)^2 + (y - v1_y)^2 + 0.1) - (v2_x - x) * 3.0 / ((x - v2_x)^2 + (y - v2_y)^2 + 0.1) - 0.2 * sin(x * 0.5) * sin(y * 0.5) * exp(-t * 0.1)
+
+// Number plane for streamlines
+plane = number_plane(-4, 4, -3, 3, 0.5, 0.5, (8, 6), false).pos(0, 0).stroke(#738CB88C, 0.8)
+
+// Animated streamlines
+streams = animated_stream_lines(plane, (x, y) => (u_vel(x, y), v_vel(x, y)), -4..4, -3..3, dx: 0.5, dy: 0.5, max_steps: 100, flow_speed: 2.0)
+
+// Passive tracer particles
+tracers = particle_system(
+    200, (0, 0, 0), (-2, -1.5, 0), (2, 1.5, 0),
+    (0, 0, 0), 10.0, #38BDF8, #FB7185, 0.03
+)
+
+// Vortex centers
+vortex1_dot = dot(pos: (v1_x, v1_y), r: 0.15).fill(#FB7185).glow(1.0).stroke(WHITE, 2)
+vortex2_dot = dot(pos: (v2_x, v2_y), r: 0.15).fill(#38BDF8).glow(1.0).stroke(WHITE, 2)
+vortex1_trail = traced_path(vortex1_dot, #FB7185, 2.0, 100)
+vortex2_trail = traced_path(vortex2_dot, #38BDF8, 2.0, 100)
+
+// Vorticity visualization using implicit plot
+// Positive vorticity (red), negative (blue)
+vort_pos = implicit_plot(plane, (x, y) => max(0, 3.0 / ((x - v1_x)^2 + (y - v1_y)^2 + 0.1) - 3.0 / ((x - v2_x)^2 + (y - v2_y)^2 + 0.1) - 1.0), -4, 4, -3, 3, 80, 60).stroke(#FB7185, 1.5).fill(#FB718522).glow(0.2)
+vort_neg = implicit_plot(plane, (x, y) => max(0, 3.0 / ((x - v2_x)^2 + (y - v2_y)^2 + 0.1) - 3.0 / ((x - v1_x)^2 + (y - v1_y)^2 + 0.1) - 1.0), -4, 4, -3, 3, 80, 60).stroke(#38BDF8, 1.5).fill(#38BDF822).glow(0.2)
+
+// Titles
+title = text("2D Navier-Stokes: Vortex Dipole Evolution", 0.4).pos(0, 3.3).fill(WHITE).glow(0.2)
+subtitle = text("ω_t + u·∇ω = ν∇²ω  |  Counter-rotating pair with diffusion", 0.26).pos(0, 2.85).fill(#93C5FD)
+
+// Equations
+eq1 = tex(`\frac{\partial\omega}{\partial t} + \mathbf{u}\cdot\nabla\omega = \nu\nabla^2\omega`, 0.5).pos(0, -3.0).fill(#58C4DD)
+eq2 = tex(`\mathbf{u} = \nabla^\perp\psi,\quad \nabla^2\psi = -\omega`, 0.5).pos(0, -3.6).fill(#A78BFA)
+eq3 = tex(`\text{Two vortices: } \Gamma_1 = -\Gamma_2 \to \text{mutual orbit + diffusion}`, 0.45).pos(0, -4.2).fill(#FDE047)
+
+// Legend
+leg = bulleted_list([
+    text("■ Red: positive vorticity (clockwise)", 0.2).fill(#FB7185),
+    text("■ Blue: negative vorticity (counter-clockwise)", 0.2).fill(#38BDF8),
+    text("■ Yellow: animated streamlines", 0.2).fill(#F9E26B),
+    text("■ White: passive tracers", 0.2).fill(WHITE),
+    text("■ Dots: vortex centers", 0.2).fill(WHITE),
+], 0.2, 0.25).pos(-5.5, 1.5).fill(#A8B4CC)
+
+// Animation
+play(1.0s) {
+    write(title)
+    fade_in(subtitle, leg)
+    create(plane)
+    write(eq1, eq2, eq3)
+    grow(vortex1_dot, vortex2_dot)
+}
+
+play(0.5s) {
+    show(vortex1_trail, vortex2_trail)
+}
+
+play(1.0s) {
+    fade_in(vort_pos, vort_neg)
+}
+
+play(1.0s) {
+    fade_in(streams)
+}
+
+play(1.0s) {
+    fade_in(tracers)
+}
+
+play(20.0s, rate: linear) {
+    t -> 20.0
+}
+
+play(15.0s, rate: linear) {
+    t -> 35.0
+}
+
+play(3.0s, rate: smooth) {
+    fade_out(vort_pos, vort_neg, streams, tracers, vortex1_dot, vortex2_dot, vortex1_trail, vortex2_trail,
+             plane, title, subtitle, leg, eq1, eq2, eq3)
+}
+
+~1.5

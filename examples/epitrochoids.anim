@@ -1,0 +1,149 @@
+// Epitrochoids & Hypotrochoids — The Spirograph Mathematics
+// Beautiful curves traced by a point on a circle rolling around another
+
+scene {
+    bg: #000000 -> #030712,
+    tonemap: agx,
+    fps: 60,
+    blur: 3,
+    aberration: 0.25,
+    grain: 0.002
+}
+
+// Parameters
+R := 3.0       // Fixed circle radius
+r := 1.0       // Rolling circle radius
+d := 1.5       // Distance from rolling center to tracing point
+th := 0.0      // Animation parameter
+
+// Epitrochoid: circle rolls outside fixed circle
+// x = (R+r)*cos(th) - d*cos((R+r)/r * th)
+// y = (R+r)*sin(th) - d*sin((R+r)/r * th)
+
+// Hypotrochoid: circle rolls inside fixed circle
+// x = (R-r)*cos(th) + d*cos((R-r)/r * th)
+// y = (R-r)*sin(th) - d*sin((R-r)/r * th)
+
+ratio := (R + r) / r
+ratio_h := (R - r) / r
+
+// Epitrochoid point
+epi_x := (R + r) * cos(th) - d * cos(ratio * th)
+epi_y := (R + r) * sin(th) - d * sin(ratio * th)
+
+// Hypotrochoid point
+hyp_x := (R - r) * cos(th) + d * cos(ratio_h * th)
+hyp_y := (R - r) * sin(th) - d * sin(ratio_h * th)
+
+// Fixed circles
+fixed_epi = circle(R).pos(-3.5, 0).stroke(#5280C744, 1.0).fill(#00000000)
+fixed_hyp = circle(R).pos(3.5, 0).stroke(#5280C744, 1.0).fill(#00000000)
+
+// Rolling circles
+roll_epi = circle(r).pos(epi_x + d * cos(ratio * th), epi_y + d * sin(ratio * th)).stroke(#38BDF8, 1.5).fill(#38BDF822)
+roll_hyp = circle(r).pos(hyp_x - d * cos(ratio_h * th), hyp_y - d * sin(ratio_h * th)).stroke(#4ADE80, 1.5).fill(#4ADE8022)
+
+// Tracing points
+dot_epi = dot(pos: (epi_x - 3.5, epi_y), r: 0.08).fill(#F9E26B).glow(1.0)
+dot_hyp = dot(pos: (hyp_x + 3.5, hyp_y), r: 0.08).fill(#FB7185).glow(1.0)
+
+// Trails
+trail_epi = traced_path(dot_epi, #F9E26B, 2.5, 300)
+trail_hyp = traced_path(dot_hyp, #FB7185, 2.5, 300)
+
+// Connecting lines (show the geometry)
+conn_epi = line((-3.5, 0), (epi_x - 3.5, epi_y)).stroke(#38BDF866, 1.0).dash(6, 4)
+conn_epi2 = line((epi_x - 3.5, epi_y), (epi_x - 3.5 + d * cos(ratio * th), epi_y + d * sin(ratio * th))).stroke(#F9E26B66, 1.0)
+
+conn_hyp = line((3.5, 0), (hyp_x + 3.5, hyp_y)).stroke(#4ADE8066, 1.0).dash(6, 4)
+conn_hyp2 = line((hyp_x + 3.5, hyp_y), (hyp_x + 3.5 - d * cos(ratio_h * th), hyp_y - d * sin(ratio_h * th))).stroke(#FB718566, 1.0)
+
+// Titles
+title = text("Epitrochoids & Hypotrochoids", 0.42).pos(0, 3.3).fill(WHITE).glow(0.2)
+sub_epi = text("Epitrochoid (rolling outside)", 0.26).pos(-3.5, 2.8).fill(#38BDF8)
+sub_hyp = text("Hypotrochoid (rolling inside)", 0.26).pos(3.5, 2.8).fill(#4ADE80)
+
+// Equations
+eq_epi = tex(`x = (R+r)\cos\theta - d\cos(\frac{R+r}{r}\theta)`, 0.45).pos(-3.5, -3.0).fill(#38BDF8)
+eq_epi2 = tex(`y = (R+r)\sin\theta - d\sin(\frac{R+r}{r}\theta)`, 0.45).pos(-3.5, -3.5).fill(#38BDF8)
+eq_hyp = tex(`x = (R-r)\cos\theta + d\cos(\frac{R-r}{r}\theta)`, 0.45).pos(3.5, -3.0).fill(#4ADE80)
+eq_hyp2 = tex(`y = (R-r)\sin\theta - d\sin(\frac{R-r}{r}\theta)`, 0.45).pos(3.5, -3.5).fill(#4ADE80)
+
+// Parameter display
+param_text = text("R = 3.0  |  r = 1.0  |  d = 1.5", 0.24).pos(0, -2.5).fill(#A8B4CC)
+
+// Special curves info
+special = bulleted_list([
+    text("d = r: Epicycloid / Hypocycloid (cusps)", 0.2).fill(#F9E26B),
+    text("R = 2r, d = r: Cardioid / Line segment", 0.2).fill(#F9E26B),
+    text("R = 3r, d = r: Nephroid / Deltoid (3 cusps)", 0.2).fill(#F9E26B),
+    text("R = 4r, d = r: Astroid (4 cusps)", 0.2).fill(#F9E26B),
+], 0.2, 0.25).pos(-5.5, 1.0).fill(#A8B4CC)
+
+// Animation
+play(1.0s) {
+    write(title)
+    fade_in(sub_epi, sub_hyp, param_text)
+    create(fixed_epi, fixed_hyp)
+    grow(roll_epi, roll_hyp)
+    grow(dot_epi, dot_hyp)
+    fade_in(conn_epi, conn_epi2, conn_hyp, conn_hyp2)
+    write(eq_epi, eq_epi2, eq_hyp, eq_hyp2)
+    fade_in(special)
+}
+
+play(0.5s) {
+    show(trail_epi, trail_hyp)
+}
+
+play(12.0s, rate: linear) {
+    th -> 12 * 3.14159
+    R -> 3.0
+    r -> 1.0
+    d -> 1.5
+}
+
+play(1.0s) {
+    // Change parameters for different curves
+    R -> 4.0
+    r -> 1.0
+    d -> 1.0
+    th -> 0.0
+    param_text = text("R = 4.0  |  r = 1.0  |  d = 1.0  (Astroid)", 0.24).pos(0, -2.5).fill(#FDE047)
+}
+
+play(8.0s, rate: linear) {
+    th -> 8 * 3.14159
+}
+
+play(1.0s) {
+    R -> 3.0
+    r -> 1.0
+    d -> 0.5
+    th -> 0.0
+    param_text = text("R = 3.0  |  r = 1.0  |  d = 0.5  (Curate)", 0.24).pos(0, -2.5).fill(#A78BFA)
+}
+
+play(8.0s, rate: linear) {
+    th -> 8 * 3.14159
+}
+
+play(1.0s) {
+    R -> 2.0
+    r -> 1.0
+    d -> 1.0
+    th -> 0.0
+    param_text = text("R = 2.0  |  r = 1.0  |  d = 1.0  (Cardioid / Line)", 0.24).pos(0, -2.5).fill(#FB7185)
+}
+
+play(8.0s, rate: linear) {
+    th -> 8 * 3.14159
+}
+
+play(2.0s, rate: smooth) {
+    fade_out(trail_epi, trail_hyp, roll_epi, roll_hyp, dot_epi, dot_hyp,
+             conn_epi, conn_epi2, conn_hyp, conn_hyp2, fixed_epi, fixed_hyp,
+             title, sub_epi, sub_hyp, eq_epi, eq_epi2, eq_hyp, eq_hyp2, param_text, special)
+}
+
+~1.5

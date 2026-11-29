@@ -1,0 +1,133 @@
+// 3D Showcase — DSL-Compatible Primitives
+// sphere, torus, cube, polyhedron, surface3d, parametric_curve
+
+scene {
+    bg: #000000 -> #030712,
+    tonemap: agx,
+    fps: 60,
+    blur: 3,
+    aberration: 0.3,
+    grain: 0.002
+}
+
+// Time
+t := 0.0
+
+// Camera positions
+cam_start = camera(pos: (0, 0, 12), target: (0, 0, 0), fov: 35)
+cam_orbit = camera(pos: (8, 5, 8), target: (0, 0, 0), fov: 35)
+cam_close = camera(pos: (0, 0, 6), target: (0, 0, 0), fov: 50)
+
+// Platonic solids (index: 0=tetra, 1=cube, 2=octa, 3=dodec, 4=icosa)
+tetra = polyhedron(0, 2.5).stroke(#38BDF8, 2.0).fill(#38BDF822).glow(0.2)
+cube_obj = polyhedron(1, 2.5).stroke(#4ADE80, 2.0).fill(#4ADE8022).glow(0.2)
+octa = polyhedron(2, 2.5).stroke(#F9E26B, 2.0).fill(#F9E26B22).glow(0.2)
+dodec = polyhedron(3, 2.5).stroke(#FB7185, 2.0).fill(#FB718522).glow(0.2)
+icosa = polyhedron(4, 2.5).stroke(#A78BFA, 2.0).fill(#A78BFA22).glow(0.2)
+
+// Sphere & torus
+sphere_obj = sphere(2.5, 48, 48).stroke(#5280C744, 0.8).fill(#00000000).wireframe(10.0, 0.2)
+torus_obj = torus(2.5, 0.8, 48, 32).stroke(#5280C744, 0.5).fill(#38BDF811).wireframe(8.0, 0.15)
+
+// Parametric curves
+helix = parametric_curve(
+    s => (1.5 * cos(s), 1.5 * sin(s), 0.5 * s),
+    0, 4 * 3.14159, 200
+).stroke(#38BDF8, 3.0).glow(0.3)
+
+torus_knot = parametric_curve(
+    s => ((2 + 0.8 * cos(3*s)) * cos(2*s), (2 + 0.8 * cos(3*s)) * sin(2*s), 0.8 * sin(3*s)),
+    0, 2 * 3.14159, 200
+).stroke(#F9E26B, 3.0).glow(0.3)
+
+// Surface3d: Enneper's surface
+enneper = surface3d(
+    (u, v) => (u - u^3/3 + u*v^2, v - v^3/3 + v*u^2, u^2 - v^2),
+    u: -2..2, v: -2..2, nu: 50, nv: 50
+).stroke(#5280C744, 0.5).wireframe(10.0, 0.2)
+
+// Surface3d: Möbius strip
+mobius = surface3d(
+    (u, v) => ((2 + v/2 * cos(u/2)) * cos(u), (2 + v/2 * cos(u/2)) * sin(u), v/2 * sin(u/2)),
+    u: 0..6.28, v: -1..1, nu: 40, nv: 10
+).stroke(#FB7185, 0.5).fill(#FB718522).wireframe(8.0, 0.15)
+
+// Surface3d: Saddle surface
+saddle = surface3d(
+    (u, v) => (u, v, u*v),
+    u: -2..2, v: -2..2, nu: 30, nv: 30
+).stroke(#A78BFA, 0.5).wireframe(10.0, 0.15)
+
+// Titles
+title = text("3D Primitives in DSL", 0.45).pos(0, 3.3).fill(WHITE).glow(0.2)
+subtitle = text("sphere, torus, polyhedra, surface3d, parametric_curve", 0.26).pos(0, 2.8).fill(#93C5FD)
+
+// Labels
+labels = [
+    text("Tetrahedron", 0.24).pos(0, -3.0).fill(#38BDF8),
+    text("Cube", 0.24).pos(0, -3.0).fill(#4ADE80),
+    text("Octahedron", 0.24).pos(0, -3.0).fill(#F9E26B),
+    text("Dodecahedron", 0.24).pos(0, -3.0).fill(#FB7185),
+    text("Icosahedron", 0.24).pos(0, -3.0).fill(#A78BFA),
+]
+
+// Animation sequence
+play(1.0s) {
+    write(title)
+    fade_in(subtitle)
+    camera -> cam_start
+}
+
+play(1.5s) {
+    lagged(2.0s, 0.2) {
+        grow(tetra, cube_obj, octa, dodec, icosa)
+    }
+}
+
+play(4.0s, rate: linear) {
+    t -> 4.0
+    camera -> cam_orbit
+}
+
+play(1.5s, rate: smooth) {
+    fade_out(tetra, cube_obj, octa, dodec, icosa)
+    grow(sphere_obj, torus_obj)
+}
+
+play(4.0s, rate: linear) {
+    t -> 8.0
+}
+
+play(1.5s, rate: smooth) {
+    fade_out(sphere_obj, torus_obj)
+    grow(helix, torus_knot)
+}
+
+play(4.0s, rate: linear) {
+    t -> 12.0
+}
+
+play(1.5s, rate: smooth) {
+    fade_out(helix, torus_knot)
+    grow(enneper, mobius)
+}
+
+play(4.0s, rate: linear) {
+    t -> 16.0
+}
+
+play(1.5s, rate: smooth) {
+    fade_out(enneper, mobius)
+    grow(saddle)
+}
+
+play(4.0s, rate: linear) {
+    t -> 20.0
+    camera -> cam_close
+}
+
+play(3.0s, rate: smooth) {
+    fade_out(saddle, title, subtitle)
+}
+
+~1.5

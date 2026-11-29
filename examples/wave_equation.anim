@@ -1,0 +1,165 @@
+// Wave Equation — 1D Wave Propagation with Reflection & Interference
+// u_tt = c² u_xx  with various boundary conditions
+
+scene {
+    bg: #000000 -> #030712,
+    tonemap: agx,
+    fps: 60,
+    blur: 2,
+    aberration: 0.2,
+    grain: 0.001
+}
+
+t := 0.0
+c = 2.0  // wave speed
+L = 8.0  // domain length
+
+// Initial conditions: Gaussian pulse
+fn gaussian(x, center, width) {
+    return exp(-(x - center)^2 / (2 * width^2))
+}
+
+// Wave solution via d'Alembert: u(x,t) = f(x-ct) + g(x+ct)
+// For fixed ends: method of images (odd extension)
+
+fn wave_fixed(x, t) {
+    // Sum over image sources for fixed boundary at x=0, x=L
+    sum = 0.0
+    for n in range(-3, 4) {
+        // Images for left boundary (odd extension)
+        img1 = 2*n*L + x
+        img2 = 2*n*L - x
+        // Right boundary images
+        img3 = 2*n*L + (2*L - x)
+        img4 = 2*n*L - (2*L - x)
+        
+        sum += gaussian(img1 - c*t, L/4, 0.5) - gaussian(img1 + c*t, L/4, 0.5)
+        sum += gaussian(img2 - c*t, L/4, 0.5) - gaussian(img2 + c*t, L/4, 0.5)
+        sum += gaussian(img3 - c*t, L/4, 0.5) - gaussian(img3 + c*t, L/4, 0.5)
+        sum += gaussian(img4 - c*t, L/4, 0.5) - gaussian(img4 + c*t, L/4, 0.5)
+    }
+    return sum * 0.5
+}
+
+// Two waves interfering
+fn wave1(x, t) { return 0.8 * sin(2*PI*(x - c*t)/2.0) * exp(-(x - c*t - 2)^2 / 2) }
+fn wave2(x, t) { return 0.6 * sin(2*PI*(x + c*t)/1.5) * exp(-(x + c*t + 2)^2 / 2) }
+fn wave_total(x, t) { return wave1(x, t) + wave2(x, t) }
+
+// Standing wave
+fn standing(x, t, n) {
+    return sin(n * PI * x / L) * cos(n * PI * c * t / L)
+}
+
+// Axes for wave plot
+ax = axes { x: 0..L:1, y: -1.5..1.5:0.5, size: (10, 3.5), ticks: true, grid: true }.pos(-5, -1.5).stroke(#738CB88C, 1.2)
+
+// Wave curves
+wave_curve = ax.plot(x => wave_total(x, t), x: 0..L, samples: 200).stroke(#38BDF8, 2.5).glow(0.3)
+wave1_curve = ax.plot(x => wave1(x, t), x: 0..L, samples: 200).stroke(#38BDF866, 1.5).dash(8, 4)
+wave2_curve = ax.plot(x => wave2(x, t), x: 0..L, samples: 200).stroke(#4ADE8066, 1.5).dash(8, 4)
+
+// Fixed endpoints
+left_end = dot(pos: (-5, -1.5), r: 0.1).fill(WHITE).glow(0.5)
+right_end = dot(pos: (5, -1.5), r: 0.1).fill(WHITE).glow(0.5)
+
+// Energy density
+energy_curve = ax.plot(x => 0.5 * (wave_total(x, t))^2, x: 0..L, samples: 200).stroke(#F9E26B, 1.5).fill(#F9E26B22)
+
+// Titles
+title = text("1D Wave Equation: u_tt = c² u_xx", 0.42).pos(0, 3.3).fill(WHITE).glow(0.2)
+subtitle = text("Superposition, reflection at fixed boundaries, interference", 0.26).pos(0, 2.85).fill(#93C5FD)
+
+// Legend
+leg = bulleted_list([
+    text("■ Total wave (superposition)", 0.2).fill(#38BDF8),
+    text("■ Right-moving component", 0.2).fill(#38BDF866),
+    text("■ Left-moving component", 0.2).fill(#4ADE8066),
+    text("■ Energy density ½u²", 0.2).fill(#F9E26B),
+], 0.2, 0.25).pos(-5.5, 1.5).fill(#A8B4CC)
+
+// Parameters display
+param_text = text("c = 2.0  |  L = 8.0  |  Fixed boundaries", 0.24).pos(0, -3.0).fill(#A8B4CC)
+eq = tex(`u(x,t) = f(x-ct) + g(x+ct)\quad\text{(d'Alembert solution)}`, 0.55).pos(0, -3.5).fill(#58C4DD)
+eq2 = tex(`u(0,t)=u(L,t)=0 \implies \text{odd periodic extension}`, 0.5).pos(0, -4.0).fill(#A78BFA)
+
+// Phase space: u vs u_t at a point
+ps_ax = axes { x: -1.5..1.5:0.5, y: -3..3:1, size: (3.5, 3.5), ticks: true, grid: true }.pos(5.5, 1.0).stroke(#738CB88C, 1.2)
+ps_title = text("Phase Space at x=L/4", 0.22).pos(5.5, 2.8).fill(#93C5FD)
+
+// Track point at x = L/4
+x_track = L/4
+u_track := wave_total(x_track, t)
+ut_track := -c * 0.8 * cos(2*PI*(x_track - c*t)/2.0) * exp(-(x_track - c*t - 2)^2 / 2) \
+          + c * 0.6 * cos(2*PI*(x_track + c*t)/1.5) * exp(-(x_track + c*t + 2)^2 / 2)
+
+ps_dot = dot(pos: (u_track, ut_track), r: 0.08).fill(#F9E26B).glow(1.0)
+ps_trail = traced_path(ps_dot, #F9E26B, 1.5, 200)
+
+// Standing wave demo
+stand_ax = axes { x: 0..L:1, y: -1.5..1.5:0.5, size: (10, 3.5), ticks: true, grid: true }.pos(-5, -1.5).stroke(#738CB88C, 1.2).visible(false)
+stand_curves = []
+for n in range(1, 5) {
+    stand_curves[n-1] = stand_ax.plot(x => standing(x, t, n), x: 0..L, samples: 200)
+        .stroke([#38BDF8, #4ADE80, #F9E26B, #FB7185][n-1], 2.0)
+        .visible(false)
+}
+stand_title = text("Standing Wave Modes (superposition)", 0.38).pos(0, 2.85).fill(#93C5FD).visible(false)
+
+// Animation sequence
+play(1.0s) {
+    write(title)
+    fade_in(subtitle, param_text, eq, eq2)
+    create(ax)
+    create(left_end, right_end)
+    grow(wave_curve)
+    fade_in(leg)
+    camera -> camera(pos: (0, 0, 10), target: (0, 0, 0))
+}
+
+play(0.5s) {
+    create(wave1_curve, wave2_curve)
+    create(energy_curve)
+}
+
+play(12.0s, rate: linear) {
+    t -> 12.0
+}
+
+play(1.0s) {
+    fade_out(wave1_curve, wave2_curve, energy_curve, leg)
+}
+
+play(1.0s) {
+    // Show standing waves
+    fade_out(wave_curve)
+    create(stand_ax)
+    fade_in(stand_title)
+    lagged(2.0s, 0.3) {
+        grow(stand_curves[0], stand_curves[1], stand_curves[2], stand_curves[3])
+    }
+}
+
+play(8.0s, rate: linear) {
+    t -> 20.0
+}
+
+play(1.0s) {
+    fade_out(stand_curves[0], stand_curves[1], stand_curves[2], stand_curves[3])
+}
+
+play(1.0s) {
+    // Show interference pattern
+    fade_in(wave_curve, wave1_curve, wave2_curve, energy_curve, leg)
+    stand_title = text("Beats & Interference", 0.38).pos(0, 2.85).fill(#FDE047).glow(0.3)
+}
+
+play(10.0s, rate: linear) {
+    t -> 30.0
+}
+
+play(2.0s, rate: smooth) {
+    fade_out(wave_curve, wave1_curve, wave2_curve, energy_curve, leg, stand_title, ax, left_end, right_end)
+}
+
+~1.5

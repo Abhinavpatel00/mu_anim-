@@ -1,0 +1,184 @@
+// Differential Geometry — Curves & Surfaces
+// Frenet-Serret frame, curvature, torsion, Gaussian/mean curvature
+
+scene {
+    bg: #000000 -> #030712,
+    tonemap: agx,
+    fps: 60,
+    blur: 3,
+    aberration: 0.3,
+    grain: 0.002
+}
+
+// Time
+t := 0.0
+
+// Camera
+cam_3d = camera(pos: (8, 5, 8), target: (0, 0, 0), fov: 35)
+
+// Space curve: helix with varying curvature
+// r(s) = (a cos s, a sin s, b s)
+a = 1.5
+b = 0.5
+
+// Curve
+helix = parametric_curve(
+    s => (a * cos(s), a * sin(s), b * s),
+    0, 4 * 3.14159, 200
+).stroke(#38BDF8, 3.0).glow(0.3)
+
+// Moving point on curve
+s_pos := t * 2.0
+pt = (a * cos(s_pos), a * sin(s_pos), b * s_pos)
+curve_pt = dot3d(pt, 0.1).fill(WHITE).glow(1.0)
+
+// Frenet frame
+// T = r'/|r'|, N = T'/|T'|, B = T×N
+// For helix: κ = a/(a²+b²), τ = b/(a²+b²)
+kappa = a / (a*a + b*b)
+tau = b / (a*a + b*b)
+
+T = (-sin(s_pos), cos(s_pos), b/a * 0.5)  // approximate
+T_len = sqrt(T.x^2 + T.y^2 + T.z^2)
+T = (T.x/T_len, T.y/T_len, T.z/T_len)
+
+// Normal (points toward center for helix)
+N = (-cos(s_pos), -sin(s_pos), 0)
+N_len = sqrt(N.x^2 + N.y^2 + N.z^2)
+N = (N.x/N_len, N.y/N_len, N.z/N_len)
+
+// Binormal = T × N
+B = (T.y*N.z - T.z*N.y, T.z*N.x - T.x*N.z, T.x*N.y - T.y*N.x)
+
+// Frame arrows
+T_arrow = arrow3d(pt, (pt.x + T.x, pt.y + T.y, pt.z + T.z), 0.04, 0.1, 0.2, 8).color(#38BDF8).stroke(3.0).glow(0.3)
+N_arrow = arrow3d(pt, (pt.x + N.x, pt.y + N.y, pt.z + N.z), 0.04, 0.1, 0.2, 8).color(#4ADE80).stroke(3.0).glow(0.3)
+B_arrow = arrow3d(pt, (pt.x + B.x, pt.y + B.y, pt.z + B.z), 0.04, 0.1, 0.2, 8).color(#FB7185).stroke(3.0).glow(0.3)
+
+// Osculating circle
+R_osc = 1 / kappa
+osc_center = (pt.x + N.x * R_osc, pt.y + N.y * R_osc, pt.z + N.z * R_osc)
+osc_circle = circle(R_osc).pos(osc_center).stroke(#F9E26B, 1.5).dash(8, 4).glow(0.2)
+
+// Rectifying plane (T-B plane)
+rect_plane = surface3d(
+    (u, v) => (pt.x + T.x*u + B.x*v, pt.y + T.y*u + B.y*v, pt.z + T.z*u + B.z*v),
+    (u, v, p, n) => #5280C722,
+    -1, 1, -1, 1, 5, 5
+).fill(#5280C711).stroke(#5280C744, 0.5)
+
+// Normal plane (N-B plane)
+norm_plane = surface3d(
+    (u, v) => (pt.x + N.x*u + B.x*v, pt.y + N.y*u + B.y*v, pt.z + N.z*u + B.z*v),
+    (u, v, p, n) => #5280C722,
+    -1, 1, -1, 1, 5, 5
+).fill(#5280C711).stroke(#5280C744, 0.5)
+
+// Curvature/torsion graphs
+k_ax = axes(x: 0..25:5, y: 0..1:0.2, size: (4, 2), ticks: true, grid: true).pos(-5, -3).stroke(#738CB88C, 1.0)
+t_ax = axes(x: 0..25:5, y: 0..0.5:0.1, size: (4, 2), ticks: true, grid: true).pos(-5, -5).stroke(#738CB88C, 1.0)
+
+k_curve = k_ax.plot(x => kappa + 0.1 * sin(x), x: 0..25, samples: 100).stroke(#4ADE80, 2.0)
+t_curve = t_ax.plot(x => tau + 0.05 * cos(x), x: 0..25, samples: 100).stroke(#FB7185, 2.0)
+
+// Surface: torus with color-coded Gaussian curvature
+torus_u := 2.5
+torus_v := 0.8
+torus = torus(torus_u, torus_v, 48, 32).stroke(#5280C744, 0.5).visible(false)
+
+// Color by Gaussian curvature K = cos(v) / (R + r cos(v))
+torus_k = surface3d(
+    (u, v) => {
+        u2 = u * 2 * 3.14159
+        v2 = v * 2 * 3.14159
+        R = torus_u
+        r = torus_v
+        return ((R + r * cos(v2)) * cos(u2), (R + r * cos(v2)) * sin(u2), r * sin(v2))
+    },
+    (u, v, p, n) => {
+        // Gaussian curvature K = cos(v) / (R + r cos(v))
+        K = cos(v * 2 * 3.14159) / (torus_u + torus_v * cos(v * 2 * 3.14159))
+        H = (torus_u + 2 * torus_v * cos(v * 2 * 3.14159)) / (2 * torus_v * (torus_u + torus_v * cos(v * 2 * 3.14159)))
+        h = (K + 1) * 0.5
+        return mix(#38BDF8, #FB7185, h)
+    },
+    0, 1, 0, 1, 50, 30
+).stroke(#5280C744, 0.3).set_wireframe(0.1, 0.15).visible(false)
+
+// Principal directions
+// u-lines (parallels) and v-lines (meridians)
+prin_u = parametric_curve(
+    u => ((torus_u + torus_v * cos(0)) * cos(u), (torus_u + torus_v * cos(0)) * sin(u), torus_v * sin(0)),
+    0, 2*3.14159, 50
+).stroke(#38BDF8, 2.0).glow(0.2).visible(false)
+
+prin_v = parametric_curve(
+    v => ((torus_u + torus_v * cos(v)) * cos(0), (torus_u + torus_v * cos(v)) * sin(0), torus_v * sin(v)),
+    0, 2*3.14159, 50
+).stroke(#FB7185, 2.0).glow(0.2).visible(false)
+
+// Titles
+title = text("Differential Geometry: Curves & Surfaces", 0.4).pos(0, 3.3).fill(WHITE).glow(0.2)
+subtitle = text("Frenet-Serret frame, curvature, torsion, Gaussian & mean curvature", 0.26).pos(0, 2.8).fill(#93C5FD)
+
+// Equations
+eq1 = tex(`\mathbf{T} = \frac{d\mathbf{r}}{ds},\quad \mathbf{N} = \frac{d\mathbf{T}/ds}{\kappa},\quad \mathbf{B} = \mathbf{T}\times\mathbf{N}`, 0.5).pos(0, -3.0).fill(#58C4DD)
+eq2 = tex(`\frac{d}{ds}\begin{pmatrix}\mathbf{T}\\\mathbf{N}\\\mathbf{B}\end{pmatrix} = \begin{pmatrix}0&\kappa&0\\-\kappa&0&\tau\\0&-\tau&0\end{pmatrix}\begin{pmatrix}\mathbf{T}\\\mathbf{N}\\\mathbf{B}\end{pmatrix}`, 0.45).pos(0, -3.6).fill(#A78BFA)
+eq3 = tex(`K = \kappa_1\kappa_2,\quad H = \frac{\kappa_1+\kappa_2}{2}\quad\text{(Gaussian, mean curvature)}`, 0.5).pos(0, -4.2).fill(#FDE047)
+
+// Legend
+leg = bulleted_list([
+    text("■ Blue: Tangent T", 0.2).fill(#38BDF8),
+    text("■ Green: Normal N", 0.2).fill(#4ADE80),
+    text("■ Red: Binormal B", 0.2).fill(#FB7185),
+    text("■ Yellow: osculating circle", 0.2).fill(#F9E26B),
+    text("■ Surface colors: Gaussian curvature K", 0.2).fill(#A78BFA),
+], 0.2, 0.25).pos(-5.5, 1.5).fill(#A8B4CC)
+
+// Animation
+play(1.0s) {
+    write(title)
+    fade_in(subtitle, leg)
+    grow(helix)
+    grow(curve_pt)
+    write(eq1, eq2)
+    camera -> cam_3d
+}
+
+play(1.0s) {
+    grow(T_arrow, N_arrow, B_arrow)
+    grow(osc_circle)
+    fade_in(rect_plane, norm_plane)
+}
+
+play(8.0s, rate: linear) {
+    t -> 8.0
+}
+
+play(1.0s) {
+    fade_out(rect_plane, norm_plane, osc_circle)
+    create(k_ax, t_ax)
+    fade_in(k_curve, t_curve)
+    write(eq3)
+}
+
+play(4.0s, rate: linear) {
+    t -> 12.0
+}
+
+play(1.0s) {
+    fade_out(helix, curve_pt, T_arrow, N_arrow, B_arrow, k_ax, t_ax, k_curve, t_curve)
+    grow(torus_k)
+    grow(prin_u, prin_v)
+}
+
+play(8.0s, rate: linear) {
+    t -> 20.0
+    camera -> camera(pos: (10, 5, 10), target: (0,0,0))
+}
+
+play(3.0s, rate: smooth) {
+    fade_out(torus_k, prin_u, prin_v, title, subtitle, leg, eq1, eq2, eq3)
+}
+
+~1.5

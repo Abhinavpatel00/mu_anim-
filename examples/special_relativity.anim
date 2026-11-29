@@ -1,0 +1,306 @@
+// ============================================================================
+// SPECIAL RELATIVITY — MINKOWSKI SPACETIME
+// Correct Lorentz geometry, simultaneity, time dilation and length contraction
+// ============================================================================
+
+scene {
+    bg: #000000 -> #030712,
+    tonemap: aces,
+    fps: 60,
+    blur: 2,
+    aberration: 0.2,
+    grain: 0.001
+}
+
+// ---------------------------------------------------------------------------
+// 1. PHYSICAL PARAMETERS
+// ---------------------------------------------------------------------------
+
+// Rapidity is unbounded; beta = tanh(phi) always remains below light speed.
+phi := 0.0
+beta := tanh(phi)
+gamma := cosh(phi)
+
+// c = 1, so ct is used as the vertical spacetime coordinate.
+c = 1.0
+
+// ---------------------------------------------------------------------------
+// 2. SPACETIME COORDINATE SYSTEM
+// ---------------------------------------------------------------------------
+
+origin = (-3.5, -2.0)
+
+S_ax = axes(
+    x: -4..4:1,
+    y: -4..4:1,
+    size: (7, 7),
+    ticks: true,
+    grid: true,
+    tips: true
+).pos(-3.5, -2).stroke(#738CB88C, 1.2)
+
+S_x = arrow((-3.5, -2), (3.5, -2))
+    .color(#38BDF8).stroke(2.5)
+
+S_t = arrow((-3.5, -2), (-3.5, 2))
+    .color(#FB7185).stroke(2.5)
+
+S_lbl_x = text("x", 0.3).pos(3.7, -2.2).fill(#38BDF8)
+S_lbl_t = text("ct", 0.3).pos(-3.8, 2.2).fill(#FB7185)
+
+// ---------------------------------------------------------------------------
+// 3. LIGHT CONE
+// ---------------------------------------------------------------------------
+
+// Null directions: ct = +/- x.
+// Both lines remain invariant under Lorentz transformations.
+
+light_cone_up = line(
+    (-5.5, 0), ( -1.5, 0)
+).stroke(#F9E26B, 1.5).glow(0.3)
+
+// Draw in local coordinates around the spacetime origin.
+light_right = line((-3.5, -2), (0.5, 2))
+    .stroke(#F9E26B, 1.5).glow(0.3)
+
+light_left = line((-3.5, -2), (-7.5, 2))
+    .stroke(#F9E26B, 1.5).glow(0.3)
+
+// ---------------------------------------------------------------------------
+// 4. LORENTZ-TRANSFORMED COORDINATE AXES
+// ---------------------------------------------------------------------------
+
+// x' axis:
+// ct' = 0 => ct = beta*x
+//
+// ct' axis:
+// x' = 0 => x = beta*ct
+//
+// Both axes intersect at the spacetime origin.
+
+Spx_axis = line(
+    (-3.5 - 2.0, -2.0 - 2.0*beta),
+    (-3.5 + 2.0, -2.0 + 2.0*beta)
+).stroke(#4ADE80, 2.2)
+
+Spt_axis = line(
+    (-3.5 - 2.0*beta, -2.0 - 2.0),
+    (-3.5 + 2.0*beta, -2.0 + 2.0)
+).stroke(#A78BFA, 2.2)
+
+// ---------------------------------------------------------------------------
+// 5. EVENT AND LORENTZ TRANSFORMATION
+// ---------------------------------------------------------------------------
+
+event_x := 1.0
+event_ct := 2.0
+
+// Event in S coordinates.
+event = dot(
+    pos: (-3.5 + event_x, -2.0 + event_ct),
+    r: 0.11
+).fill(WHITE).glow(1.0)
+
+// Event coordinates in S'.
+// x' = gamma * (x - beta*ct)
+// ct' = gamma * (ct - beta*x)
+
+event_xp := gamma * (event_x - beta*event_ct)
+event_ctp := gamma * (event_ct - beta*event_x)
+
+// ---------------------------------------------------------------------------
+// 6. LENGTH CONTRACTION
+// ---------------------------------------------------------------------------
+
+// Rest length L0 = 2.
+// Moving length L = L0 / gamma.
+//
+// Rod is horizontal because its length is measured simultaneously in S.
+
+L0 = 2.0
+
+rod_rest = line(
+    (-4.5, 3), (-2.5, 3)
+).stroke(#38BDF8, 3.0).glow(0.2)
+
+rod_moving = line(
+    (-3.5 - L0/(2.0*gamma), 2.5),
+    (-3.5 + L0/(2.0*gamma), 2.5)
+).stroke(#FB7185, 3.0).glow(0.2)
+
+// ---------------------------------------------------------------------------
+// 7. INVARIANT INTERVAL PANEL
+// ---------------------------------------------------------------------------
+
+inv_ax = axes(
+    x: 0..5:1,
+    y: -5..5:1,
+    size: (4, 4),
+    ticks: true,
+    grid: true
+).pos(4, -2).stroke(#738CB88C, 1.0)
+
+inv_title = text(
+    "Minkowski interval: s² = (ct)² - x²",
+    0.22
+).pos(4, 2.2).fill(#93C5FD)
+
+// Timelike hyperbolas: ct² - x² = k
+// Both positive and negative time branches.
+
+h1p = inv_ax.plot(x => sqrt(x*x + 1), x: -5..5, samples: 120)
+    .stroke(#5280C7AA, 1.0)
+
+h1n = inv_ax.plot(x => -sqrt(x*x + 1), x: -5..5, samples: 120)
+    .stroke(#5280C766, 1.0)
+
+h2p = inv_ax.plot(x => sqrt(x*x + 4), x: -5..5, samples: 120)
+    .stroke(#5280C7AA, 1.0)
+
+h2n = inv_ax.plot(x => -sqrt(x*x + 4), x: -5..5, samples: 120)
+    .stroke(#5280C766, 1.0)
+
+// Spacelike hyperbolas: x² - ct² = k
+// Plot both left and right branches.
+
+h3p = inv_ax.plot(x => sqrt(x*x - 1), x: 1..5, samples: 120)
+    .stroke(#A78BFA88, 1.0)
+
+h3n = inv_ax.plot(x => -sqrt(x*x - 1), x: 1..5, samples: 120)
+    .stroke(#A78BFA88, 1.0)
+
+// ---------------------------------------------------------------------------
+// 8. TITLES
+// ---------------------------------------------------------------------------
+
+title = text(
+    "Special Relativity: Minkowski Spacetime",
+    0.4
+).pos(0, 3.3).fill(WHITE).glow(0.2)
+
+subtitle = text(
+    "Lorentz transformations as hyperbolic rotations",
+    0.26
+).pos(0, 2.85).fill(#93C5FD)
+
+// ---------------------------------------------------------------------------
+// 9. EQUATIONS
+// ---------------------------------------------------------------------------
+
+eq1 = tex(
+    `x' = \gamma(x-\beta ct),\quad ct' = \gamma(ct-\beta x)`,
+    0.46
+).pos(0, -3.0).fill(#58C4DD)
+
+eq2 = tex(
+    `\gamma = \cosh\phi,\quad \beta=\tanh\phi`,
+    0.46
+).pos(0, -3.55).fill(#A78BFA)
+
+eq3 = tex(
+    `s^2 = c^2\Delta t^2-\Delta x^2
+    = c^2\Delta t'^2-\Delta x'^2`,
+    0.43
+).pos(0, -4.1).fill(#FDE047)
+
+// ---------------------------------------------------------------------------
+// 10. LIVE PARAMETER DISPLAY
+// ---------------------------------------------------------------------------
+
+beta_text = text("β = ", 0.3).pos(-3.5, -4.0).fill(#A8B4CC)
+beta_val = decimal(beta, 2).pos(-2.8, -4.0).fill(#F9E26B)
+
+gamma_text = text("γ = ", 0.3).pos(-1.5, -4.0).fill(#A8B4CC)
+gamma_val = decimal(gamma, 2).pos(-0.8, -4.0).fill(#4ADE80)
+
+// ---------------------------------------------------------------------------
+// 11. LEGEND
+// ---------------------------------------------------------------------------
+
+leg = bulleted_list([
+    text("■ Blue: Rest frame x-axis", 0.2).fill(#38BDF8),
+    text("■ Red: Rest frame ct-axis", 0.2).fill(#FB7185),
+    text("■ Green: Moving frame x' axis", 0.2).fill(#4ADE80),
+    text("■ Purple: Moving frame ct' axis", 0.2).fill(#A78BFA),
+    text("■ Yellow: Light cone", 0.2).fill(#F9E26B),
+    text("■ White: Spacetime event", 0.2).fill(WHITE)
+], 0.2, 0.25).pos(-5.5, 1.5).fill(#A8B4CC)
+
+// ---------------------------------------------------------------------------
+// 12. ANIMATION
+// ---------------------------------------------------------------------------
+
+// Establish the geometry.
+
+play(1.0s) {
+    write(title)
+    fade_in(subtitle, leg)
+
+    create(S_ax, S_x, S_t, S_lbl_x, S_lbl_t)
+    create(light_right, light_left)
+
+    write(eq1, eq2, eq3)
+    fade_in(beta_text, beta_val, gamma_text, gamma_val)
+}
+
+play(1.0s) {
+    grow(Spx_axis, Spt_axis)
+    grow(event)
+    fade_in(rod_rest, rod_moving)
+}
+
+// Increase rapidity. The primed axes tilt and rod contracts.
+
+play(3.0s, rate: smooth) {
+    phi -> atanh(0.6)
+}
+
+// Approach a higher velocity.
+
+play(3.0s, rate: smooth) {
+    phi -> atanh(0.9)
+}
+
+// Return to the rest frame.
+
+play(3.0s, rate: smooth) {
+    phi -> 0.0
+}
+
+// Show invariant hyperbolas.
+
+play(1.0s) {
+    create(inv_ax)
+    fade_in(inv_title)
+    create(h1p, h1n, h2p, h2n, h3p, h3n)
+}
+
+play(3.0s) {
+    event_x -> 2.0
+    event_ct -> 3.0
+}
+
+// End scene.
+
+play(3.0s, rate: smooth) {
+    fade_out(
+        S_ax, S_x, S_t, S_lbl_x, S_lbl_t,
+        light_right, light_left,
+        Spx_axis, Spt_axis,
+        event, rod_rest, rod_moving,
+        inv_ax, inv_title,
+        h1p, h1n, h2p, h2n, h3p, h3n,
+        title, subtitle, leg,
+        eq1, eq2, eq3,
+        beta_text, beta_val,
+        gamma_text, gamma_val
+    )
+}
+
+~
+
+
+
+
+
+

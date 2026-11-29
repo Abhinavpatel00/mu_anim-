@@ -1,0 +1,223 @@
+// Polyhedra Morphing — Platonic Solids & Their Duals
+// Beautiful geometric transitions using homotopy and 3D interpolation
+
+scene {
+    bg: #000000 -> #030712,
+    tonemap: agx,
+    fps: 60,
+    blur: 3,
+    aberration: 0.3,
+    grain: 0.0015
+}
+
+t := 0.0
+
+// Camera
+cam_start = camera(pos: (0, 0, 12), target: (0, 0, 0), fov: 35)
+cam_orbit = camera(pos: (8, 5, 8), target: (0, 0, 0), fov: 35)
+cam_close = camera(pos: (0, 0, 6), target: (0, 0, 0), fov: 50)
+
+// Platonic solids data
+// We'll morph between them using homotopy on the sphere
+
+R = 2.5
+
+// Create the five Platonic solids
+tetra = polyhedron(TETRAHEDRON, R).stroke(#38BDF8, 2.0).fill(#38BDF822).glow(0.2)
+cube  = polyhedron(CUBE, R).stroke(#4ADE80, 2.0).fill(#4ADE8022).glow(0.2)
+octa  = polyhedron(OCTAHEDRON, R).stroke(#F9E26B, 2.0).fill(#F9E26B22).glow(0.2)
+dodec = polyhedron(DODECAHEDRON, R).stroke(#FB7185, 2.0).fill(#FB718522).glow(0.2)
+icosa = polyhedron(ICOSAHEDRON, R).stroke(#A78BFA, 2.0).fill(#A78BFA22).glow(0.2)
+
+// Dual pairs: cube-octa, dodec-icosa, tetra-self-dual
+// Show dual relationship by scaling
+
+cube_dual = polyhedron(OCTAHEDRON, R * 0.7).stroke(#4ADE80, 1.5).fill(#4ADE8011).dash(6, 4)
+octa_dual = polyhedron(CUBE, R * 0.7).stroke(#F9E26B, 1.5).fill(#F9E26B11).dash(6, 4)
+dodec_dual = polyhedron(ICOSAHEDRON, R * 0.7).stroke(#FB7185, 1.5).fill(#FB718511).dash(6, 4)
+icosa_dual = polyhedron(DODECAHEDRON, R * 0.7).stroke(#A78BFA, 1.5).fill(#A78BFA11).dash(6, 4)
+tetra_dual = polyhedron(TETRAHEDRON, R * 0.5).stroke(#38BDF8, 1.5).fill(#38BDF811).dash(6, 4)
+
+// Sphere for reference
+ref_sphere = sphere(R, 32, 32).stroke(#5280C733, 0.8).fill(#00000000)
+
+// Vertex dots
+tetra_verts = []
+cube_verts = []
+// ... we'll add these dynamically
+
+// Titles
+title = text("Platonic Solids & Duality", 0.45).pos(0, 3.3).fill(WHITE).glow(0.2)
+
+names = [
+    text("Tetrahedron (self-dual)", 0.28).pos(0, 2.8).fill(#38BDF8),
+    text("Cube ↔ Octahedron", 0.28).pos(0, 2.8).fill(#4ADE80),
+    text("Dodecahedron ↔ Icosahedron", 0.28).pos(0, 2.8).fill(#FB7185),
+]
+
+// Properties
+props_tetra = bulleted_list([
+    text("4 faces (Δ)  |  4 vertices  |  6 edges", 0.22).fill(#A8B4CC),
+    text("Schläfli: {3,3}  |  Dual: itself", 0.22).fill(#A8B4CC),
+], 0.22, 0.25).pos(-5, 0.5).fill(#A8B4CC)
+
+props_cube = bulleted_list([
+    text("6 faces (□)  |  8 vertices  |  12 edges", 0.22).fill(#A8B4CC),
+    text("Schläfli: {4,3}  |  Dual: Octahedron {3,4}", 0.22).fill(#A8B4CC),
+], 0.22, 0.25).pos(-5, 0.5).fill(#A8B4CC)
+
+props_octa = bulleted_list([
+    text("8 faces (Δ)  |  6 vertices  |  12 edges", 0.22).fill(#A8B4CC),
+    text("Schläfli: {3,4}  |  Dual: Cube {4,3}", 0.22).fill(#A8B4CC),
+], 0.22, 0.25).pos(-5, 0.5).fill(#A8B4CC)
+
+props_dodec = bulleted_list([
+    text("12 faces (⬠)  |  20 vertices  |  30 edges", 0.22).fill(#A8B4CC),
+    text("Schläfli: {5,3}  |  Dual: Icosahedron {3,5}", 0.22).fill(#A8B4CC),
+], 0.22, 0.25).pos(-5, 0.5).fill(#A8B4CC)
+
+props_icosa = bulleted_list([
+    text("20 faces (Δ)  |  12 vertices  |  30 edges", 0.22).fill(#A8B4CC),
+    text("Schläfli: {3,5}  |  Dual: Dodecahedron {5,3}", 0.22).fill(#A8B4CC),
+], 0.22, 0.25).pos(-5, 0.5).fill(#A8B4CC)
+
+// Equation: Euler characteristic
+euler = tex(`\chi = V - E + F = 2`, 0.6).pos(0, -3.0).fill(#93C5FD)
+euler_note = text("For all convex polyhedra: V - E + F = 2", 0.24).pos(0, -3.6).fill(#A8B4CC)
+
+// Duality explanation
+dual_eq = tex(`\text{Dual: vertices} \leftrightarrow \text{faces},\quad \text{edges} \leftrightarrow \text{edges}`, 0.5).pos(0, -4.0).fill(#FDE047)
+
+// Schläfli symbols
+schlafli = tex(`\{p,q\}: p\text{-gons}, q\text{ at each vertex}\quad \frac{1}{p}+\frac{1}{q}>\frac{1}{2}`, 0.45).pos(0, -4.6).fill(#A78BFA)
+
+// Animation sequence
+play(1.0s) {
+    write(title)
+    fade_in(names[0])
+    create(ref_sphere)
+    grow(tetra)
+    fade_in(props_tetra)
+    write(euler, euler_note)
+    camera -> cam_start
+}
+
+play(2.0s) {
+    // Show tetrahedron self-duality
+    grow(tetra_dual)
+    // Rotate to show symmetry
+    camera -> cam_orbit
+}
+
+play(3.0s, rate: smooth) {
+    // Morph tetra → cube
+    // Using homotopy: interpolate vertex positions on sphere
+    // In DSL we can't do true homotopy easily, so we cross-fade
+    fade_out(tetra, tetra_dual, props_tetra, names[0])
+    fade_in(names[1])
+    grow(cube)
+    fade_in(props_cube)
+}
+
+play(2.0s) {
+    // Show cube-octa duality
+    grow(cube_dual)
+    grow(octa_dual)
+}
+
+play(3.0s, rate: smooth) {
+    // Cross-fade cube → octa (they're dual!)
+    fade_out(cube, cube_dual, props_cube)
+    grow(octa)
+    fade_in(props_octa)
+    camera -> cam_close
+}
+
+play(2.0s) {
+    // Show octa-cube duality (same pair)
+    grow(octa_dual)
+    grow(cube_dual)
+}
+
+play(3.0s, rate: smooth) {
+    fade_out(octa, octa_dual, cube_dual, props_octa, names[1])
+    fade_in(names[2])
+    grow(dodec)
+    fade_in(props_dodec)
+}
+
+play(2.0s) {
+    grow(dodec_dual)
+}
+
+play(3.0s, rate: smooth) {
+    fade_out(dodec, dodec_dual, props_dodec)
+    grow(icosa)
+    fade_in(props_icosa)
+}
+
+play(2.0s) {
+    grow(icosa_dual)
+}
+
+play(3.0s, rate: smooth) {
+    fade_out(icosa, icosa_dual, props_icosa, names[2])
+}
+
+play(1.5s) {
+    // Show all five together in a row
+    all_solids = [
+        polyhedron(TETRAHEDRON, 1.2).pos(-5, 0, 0).stroke(#38BDF8, 2).fill(#38BDF822),
+        polyhedron(CUBE, 1.2).pos(-2.5, 0, 0).stroke(#4ADE80, 2).fill(#4ADE8022),
+        polyhedron(OCTAHEDRON, 1.2).pos(0, 0, 0).stroke(#F9E26B, 2).fill(#F9E26B22),
+        polyhedron(DODECAHEDRON, 1.2).pos(2.5, 0, 0).stroke(#FB7185, 2).fill(#FB718522),
+        polyhedron(ICOSAHEDRON, 1.2).pos(5, 0, 0).stroke(#A78BFA, 2).fill(#A78BFA22),
+    ]
+    lagged(2.0s, 0.2) {
+        grow(all_solids[0], all_solids[1], all_solids[2], all_solids[3], all_solids[4])
+    }
+    camera -> cam_start
+}
+
+play(2.0s) {
+    // Show dual pairs
+    dual_pairs = [
+        // Tetra self-dual
+        polyhedron(TETRAHEDRON, 1.2).pos(-5, 0, 0).stroke(#38BDF8, 2).fill(#38BDF822),
+        polyhedron(TETRAHEDRON, 0.6).pos(-5, 0, 0).stroke(#38BDF8, 1.5).fill(#38BDF811).dash(6,4),
+        // Cube-Octa
+        polyhedron(CUBE, 1.2).pos(-1.5, 0, 0).stroke(#4ADE80, 2).fill(#4ADE8022),
+        polyhedron(OCTAHEDRON, 0.8).pos(-1.5, 0, 0).stroke(#F9E26B, 1.5).fill(#F9E26B11).dash(6,4),
+        polyhedron(OCTAHEDRON, 1.2).pos(1.5, 0, 0).stroke(#F9E26B, 2).fill(#F9E26B22),
+        polyhedron(CUBE, 0.8).pos(1.5, 0, 0).stroke(#4ADE80, 1.5).fill(#4ADE8011).dash(6,4),
+        // Dodec-Icosa
+        polyhedron(DODECAHEDRON, 1.2).pos(5, 0, 0).stroke(#FB7185, 2).fill(#FB718522),
+        polyhedron(ICOSAHEDRON, 0.7).pos(5, 0, 0).stroke(#A78BFA, 1.5).fill(#A78BFA11).dash(6,4),
+    ]
+    lagged(3.0s, 0.15) {
+        grow(dual_pairs[0], dual_pairs[1], dual_pairs[2], dual_pairs[3],
+             dual_pairs[4], dual_pairs[5], dual_pairs[6])
+    }
+    fade_in(dual_eq)
+}
+
+play(2.0s) {
+    // Show Schläfli symbols
+    fade_in(schlafli)
+}
+
+play(8.0s, rate: linear) {
+    // Rotate all
+    camera -> camera(pos: (10, 5, 10), target: (0,0,0))
+    // Spin each solid
+    // (would need individual rotation - skip for DSL)
+}
+
+play(3.0s, rate: smooth) {
+    fade_out(all_solids[0], all_solids[1], all_solids[2], all_solids[3], all_solids[4],
+             dual_pairs[0], dual_pairs[1], dual_pairs[2], dual_pairs[3],
+             dual_pairs[4], dual_pairs[5], dual_pairs[6],
+             ref_sphere, euler, euler_note, dual_eq, schlafli)
+}
+
+~2.0

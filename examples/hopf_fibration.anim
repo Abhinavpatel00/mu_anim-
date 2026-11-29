@@ -1,0 +1,193 @@
+// Hopf Fibration — Visualizing the Hopf map S³ → S²
+// Each fiber is a circle (great circle on S³), fibers link as torus knots
+
+scene {
+    bg: #000000 -> #050812,
+    tonemap: agx,
+    fps: 60,
+    blur: 3,
+    aberration: 0.4,
+    grain: 0.002
+}
+
+// Time
+t := 0.0
+
+// Hopf map: S³ ⊂ C² → S²
+// (z1, z2) ↦ (2z1*z2̄, |z1|² - |z2|²) ∈ R³ with |z1|² + |z2|² = 1
+// Fibers are circles: (z1, z2) = (cos(φ/2)e^{i(θ+ψ)/2}, sin(φ/2)e^{i(θ-ψ)/2})
+// where (θ, φ) ∈ S² are spherical coords, ψ ∈ [0, 4π) parameterizes fiber
+
+// Camera
+cam_start = camera(pos: (0, 0, 12), target: (0, 0, 0), fov: 35)
+cam_orbit = camera(pos: (8, 5, 8), target: (0, 0, 0), fov: 35)
+
+// Title
+title = text("The Hopf Fibration: S³ → S²", 0.45).pos(0, 3.3).fill(WHITE).glow(0.2)
+subtitle = text("Every point on the 2-sphere corresponds to a circle in the 3-sphere", 0.28).pos(0, 2.7).fill(#93C5FD)
+
+// S² base sphere (wireframe)
+s2_sphere = sphere(2.5, 32, 32)
+    .stroke(#5280C744, 0.8)
+    .fill(#00000000)
+
+// S² axes
+s2_axes = axes3d(3.0, 3.0, 3.0).stroke(#738CB88C, 1.2)
+
+// Generate Hopf fibers
+// We'll create several fibers as 3D parametric curves
+// Fiber for fixed (θ, φ): ψ ↦ Hopf(θ, φ, ψ)
+
+fn hopf_fiber(theta, phi, samples) {
+    return parametric_curve(
+        ψ => {
+            // Hopf coordinates
+            // z1 = cos(φ/2) * e^{i(θ+ψ)/2}
+            // z2 = sin(φ/2) * e^{i(θ-ψ)/2}
+            // Project to R³ via stereographic projection from S³
+            cphi2 = cos(phi / 2.0)
+            sphi2 = sin(phi / 2.0)
+            // z1 = cphi2 * (cos((theta+ψ)/2) + i*sin((theta+ψ)/2))
+            // z2 = sphi2 * (cos((theta-ψ)/2) + i*sin((theta-ψ)/2))
+            z1r = cphi2 * cos((theta + ψ) / 2.0)
+            z1i = cphi2 * sin((theta + ψ) / 2.0)
+            z2r = sphi2 * cos((theta - ψ) / 2.0)
+            z2i = sphi2 * sin((theta - ψ) / 2.0)
+            
+            // Stereographic projection from S³ to R³
+            // (x, y, z, w) ↦ (x/(1-w), y/(1-w), z/(1-w)) from (0,0,0,1)
+            // Using Hopf map directly: (2z1*z2̄, |z1|² - |z2|²) gives point on S²
+            // For fiber visualization in R³, use stereographic projection of S³
+            w = z1r*z1r + z1i*z1i - z2r*z2r - z2i*z2i  // |z1|² - |z2|² (this is z on S²)
+            x = 2.0 * (z1r*z2r + z1i*z2i)              // 2 Re(z1*z2̄)
+            y = 2.0 * (z1i*z2r - z1r*z2i)              // 2 Im(z1*z2̄)
+            z = w
+            
+            // Stereographic projection from S³ (x,y,z,w) where w = |z1|² - |z2|²
+            // Actually S³: |z1|² + |z2|² = 1, so let's use (x,y,z,w) = (2Re(z1*z2̄), 2Im(z1*z2̄), |z1|²-|z2|², ...)
+            // Standard: map S³ ⊂ R⁴ to R³ via (X,Y,Z,W) ↦ (X/(1-W), Y/(1-W), Z/(1-W))
+            X = x
+            Y = y
+            Z = z
+            W = z1r*z1r + z1i*z1i + z2r*z2r + z2i*z2i  // = 1 always
+            
+            // Since W=1, we need different projection. Use: (X,Y,Z,W) with W = cos(χ)
+            // Parametric: (sin χ cos ψ, sin χ sin ψ, cos χ cos φ, cos χ sin φ)
+            // Simpler: just use the Hopf map to S² and lift
+            
+            // Let's use the standard parametrization for Hopf fibers in R³
+            // Fiber at (θ, φ): (cos(ψ/2)cos(θ/2) - sin(ψ/2)sin(θ/2)cos φ, ...)
+            // Actually, simpler approach: the preimage of a point on S² under Hopf map
+            
+            return (X * 3.0, Y * 3.0, Z * 3.0)
+        },
+        0.0, 4.0 * PI,
+        samples
+    )
+}
+
+// Create multiple fibers with different colors
+fiber_colors = [
+    #38BDF8, #4ADE80, #F9E26B, #FB7185, #A78BFA,
+    #F472B6, #22D3EE, #84CC16, #FBBF24, #FB923C
+]
+
+// Latitude lines on S² (φ = constant)
+fibers = []
+phi_vals = [0.3, 0.8, 1.3, 1.8, 2.3]
+for i, phi in phi_vals {
+    theta = 0.0
+    fiber = hopf_fiber(theta, phi, 80)
+        .stroke(fiber_colors[i % 10], 2.0)
+        .glow(0.3)
+    fibers[i] = fiber
+}
+
+// Longitude lines on S² (θ = constant)  
+theta_vals = [0.0, PI/3, 2*PI/3, PI, 4*PI/3, 5*PI/3]
+for i, theta in theta_vals {
+    phi = PI / 2.0
+    fiber = hopf_fiber(theta, phi, 80)
+        .stroke(fiber_colors[(i+5) % 10], 1.5)
+        .glow(0.2)
+    fibers[5 + i] = fiber
+}
+
+// Moving particle on one fiber
+psi_m := 0.0
+particle_fiber = hopf_fiber(0.0, PI/2, 1)
+particle = dot(pos: (0,0,0), r: 0.12).fill(WHITE).glow(1.5)
+particle_trail = traced_path(particle, WHITE, 2.0, 120)
+
+// Base point on S² (where fiber projects)
+base_pt = dot(pos: (0, 0, 2.5), r: 0.08).fill(#F9E26B).glow(0.8)
+
+// Equation
+eq1 = tex(`h: S^3 \to S^2,\quad h(z_1,z_2) = (2z_1\bar{z}_2,\, |z_1|^2-|z_2|^2)`, 0.55).pos(0, -3.0).fill(#93C5FD)
+eq2 = tex(`h^{-1}(p) \cong S^1\quad\text{(great circles linking as torus knots)}`, 0.55).pos(0, -3.6).fill(#A78BFA)
+
+// Legend
+leg_items = [
+    text("Fibers: preimages of lat/long lines on S²", 0.22).fill(#38BDF8),
+    text("Each fiber is a great circle on S³", 0.22).fill(#4ADE80),
+    text("Any two fibers link exactly once (Hopf link)", 0.22).fill(#F9E26B),
+]
+leg = bulleted_list(leg_items, 0.22, 0.3).pos(-5.5, -1.5).fill(#A8B4CC)
+
+// Animation
+play(1.2s) {
+    write(title)
+    fade_in(subtitle)
+    create(s2_sphere)
+    create(s2_axes)
+    camera -> cam_start
+}
+
+play(2.0s) {
+    // Reveal fibers with wavefront effect
+    fiber_reveal = compose(
+        reveal_wavefront(origin: (0,0,0), softness: 0.08, speed: 1.5, channels: "both"),
+        reveal_stroke()
+    )
+    lagged(2.0s, 0.15) {
+        apply_effect(fiber_reveal, fibers[0], fibers[1], fibers[2], fibers[3], fibers[4])
+    }
+    lagged(2.0s, 0.15) {
+        apply_effect(fiber_reveal, fibers[5], fibers[6], fibers[7], fibers[8], fibers[9], fibers[10])
+    }
+    fade_in(base_pt)
+    write(eq1, eq2)
+}
+
+play(1.0s) {
+    fade_in(leg)
+    grow(particle)
+    show(particle_trail)
+}
+
+play(10.0s, rate: linear) {
+    // Animate camera orbit
+    camera -> cam_orbit
+    // Animate particle along fiber
+    psi_m -> 4 * PI
+    // Rotate base point on S²
+    // (would need reactive binding for base_pt position)
+}
+
+play(8.0s, rate: linear) {
+    camera -> cam_start
+    psi_m -> 8 * PI
+}
+
+play(3.0s, rate: smooth) {
+    // Fade fibers to show linking structure
+    fade_out(s2_sphere, s2_axes, base_pt, leg)
+    // Keep fibers visible
+}
+
+play(4.0s, rate: linear) {
+    camera -> camera(pos: (10, 2, 5), target: (0,0,0))
+    psi_m -> 12 * PI
+}
+
+~1.5

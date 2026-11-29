@@ -1,0 +1,174 @@
+// Fourier Epicycles — Visualizing Fourier Series as Rotating Vectors
+// Shows how any periodic function decomposes into rotating complex exponentials
+
+scene {
+    bg: #030712 -> #0C142B,
+    tonemap: agx,
+    fps: 60,
+    blur: 2,
+    aberration: 0.2,
+    grain: 0.0015
+}
+
+// Constants
+C_LEFT  = (-3.5, 0)
+C_RIGHT = (3.5, 0)
+R_BASE  = 1.5
+
+// Time tracker (drives everything)
+t := 0.0
+
+// Harmonic angles (independent trackers for animation)
+th1 := 0.0
+th2 := 0.0
+th3 := 0.0
+th4 := 0.0
+th5 := 0.0
+
+// Left panel: complex plane with rotating vectors
+title_l = text("Fourier Series: Epicycle Construction", 0.38).pos(0, 3.2).fill(WHITE).glow(0.15)
+
+// Axes for left (complex plane)
+ax_l = axes(x: -2.5..2.5:1, y: -2.5..2.5:1, size: (4.5, 4.5), ticks: true, tips: true).pos(C_LEFT).stroke(#738CB88C, 1.4)
+
+// Right panel: time domain signal
+title_r = text("Signal Reconstruction", 0.38).pos(0, 3.2).fill(WHITE).glow(0.15)
+ax_r = axes(x: -3.14..3.14:1.57, y: -2.5..2.5:1, size: (5.5, 4.5), ticks: true, tips: true, grid: true).pos(C_RIGHT).stroke(#738CB88C, 1.4)
+
+// Color palette for harmonics
+cols = [#38BDF8, #4ADE80, #F9E26B, #FB7185, #A78BFA]
+
+// Base circle (DC component)
+base_circ = circle(R_BASE).pos(C_LEFT).stroke(#5280C766, 1.2).dash(8, 6)
+
+// Harmonic 1 (fundamental)
+r1  = R_BASE * 0.8
+c1x := C_LEFT.x + r1 * cos(th1)
+c1y := C_LEFT.y + r1 * sin(th1)
+circ1 = circle(r1).pos(c1x, c1y).stroke(cols[0], 1.8).fill(cols[0] + 33, 0.15)
+vec1  = arrow(C_LEFT, (c1x, c1y)).color(cols[0]).stroke(2.2)
+
+// Harmonic 2
+r2  = R_BASE * 0.4
+c2x := c1x + r2 * cos(th2)
+c2y := c1y + r2 * sin(th2)
+circ2 = circle(r2).pos(c2x, c2y).stroke(cols[1], 1.6).fill(cols[1] + 33, 0.15)
+vec2  = arrow((c1x, c1y), (c2x, c2y)).color(cols[1]).stroke(2.0)
+
+// Harmonic 3
+r3  = R_BASE * 0.25
+c3x := c2x + r3 * cos(th3)
+c3y := c2y + r3 * sin(th3)
+circ3 = circle(r3).pos(c3x, c3y).stroke(cols[2], 1.4).fill(cols[2] + 33, 0.15)
+vec3  = arrow((c2x, c2y), (c3x, c3y)).color(cols[2]).stroke(1.8)
+
+// Harmonic 4
+r4  = R_BASE * 0.15
+c4x := c3x + r4 * cos(th4)
+c4y := c3y + r4 * sin(th4)
+circ4 = circle(r4).pos(c4x, c4y).stroke(cols[3], 1.2).fill(cols[3] + 33, 0.15)
+vec4  = arrow((c3x, c3y), (c4x, c4y)).color(cols[3]).stroke(1.6)
+
+// Harmonic 5
+r5  = R_BASE * 0.1
+c5x := c4x + r5 * cos(th5)
+c5y := c4y + r5 * sin(th5)
+circ5 = circle(r5).pos(c5x, c5y).stroke(cols[4], 1.0).fill(cols[4] + 33, 0.15)
+vec5  = arrow((c4x, c4y), (c5x, c5y)).color(cols[4]).stroke(1.4)
+
+// Final tip (drawing point)
+tip_dot = dot(pos: (c5x, c5y), r: 0.08).fill(WHITE).glow(1.0)
+
+// Traced path of the tip
+tip_trail = traced_path(tip_dot, #F9E26B, 2.5, 180)
+
+// Signal reconstruction on right panel
+signal_fn(x) = 0.8 * sin(x) + 0.4 * sin(3*x)/3.0 + 0.25 * sin(5*x)/5.0 + 0.15 * sin(7*x)/7.0 + 0.1 * sin(9*x)/9.0
+
+signal_curve = ax_r.plot(x => signal_fn(x), x: -3.14..3.14, samples: 200).stroke(#F9E26B, 2.5)
+
+// Moving vertical line showing current time
+vline = line((t - 3.14, -2.5), (t - 3.14, 2.5)).stroke(#FFFFFF44, 1.5)
+curr_pt = dot(pos: (t - 3.14, signal_fn(t)), r: 0.09).fill(#F9E26B).glow(0.8)
+
+// Harmonic bars (amplitude spectrum)
+bar_w = 0.35
+bar_base_y = -3.5
+bar1 = rect(bar_w, 0.8).pos(-1.8, bar_base_y).fill(cols[0]).stroke(WHITE, 1)
+bar2 = rect(bar_w, 0.4).pos(-0.9, bar_base_y).fill(cols[1]).stroke(WHITE, 1)
+bar3 = rect(bar_w, 0.25).pos(0.0, bar_base_y).fill(cols[2]).stroke(WHITE, 1)
+bar4 = rect(bar_w, 0.15).pos(0.9, bar_base_y).fill(cols[3]).stroke(WHITE, 1)
+bar5 = rect(bar_w, 0.1).pos(1.8, bar_base_y).fill(cols[4]).stroke(WHITE, 1)
+
+bar_lbl1 = text("w", 0.22).pos(-1.8, bar_base_y - 0.5).fill(cols[0])
+bar_lbl2 = text("3w", 0.22).pos(-0.9, bar_base_y - 0.5).fill(cols[1])
+bar_lbl3 = text("5w", 0.22).pos(0.0, bar_base_y - 0.5).fill(cols[2])
+bar_lbl4 = text("7w", 0.22).pos(0.9, bar_base_y - 0.5).fill(cols[3])
+bar_lbl5 = text("9w", 0.22).pos(1.8, bar_base_y - 0.5).fill(cols[4])
+
+// Equation display
+eq = tex(`f(t) = \frac{4}{\pi}\sum_{n=1}^{\infty}\frac{\sin((2n-1)\omega t)}{2n-1}`, 0.65).pos(0, -3.9).fill(#93C5FD)
+
+// Animation sequence
+play(1.0s) {
+    write(title_l, title_r)
+    fade_in(ax_l, ax_r)
+    create(base_circ)
+    fade_in(eq)
+}
+
+play(1.5s) {
+    grow(circ1, vec1)
+    grow(circ2, vec2)
+    grow(circ3, vec3)
+    grow(circ4, vec4)
+    grow(circ5, vec5)
+    fade_in(tip_dot)
+    th1 -> 2.0
+    th2 -> 6.0
+    th3 -> 10.0
+    th4 -> 14.0
+    th5 -> 18.0
+}
+
+play(0.8s) {
+    show(tip_trail)
+    create(signal_curve)
+    fade_in(vline, curr_pt)
+    fade_in(bar1, bar2, bar3, bar4, bar5)
+    fade_in(bar_lbl1, bar_lbl2, bar_lbl3, bar_lbl4, bar_lbl5)
+}
+
+play(8.0s, rate: linear) {
+    t -> 6.28
+    th1 -> 8.28
+    th2 -> 22.28
+    th3 -> 38.28
+    th4 -> 54.28
+    th5 -> 70.28
+}
+
+play(1.5s) {
+    fade_out(tip_trail, vline, curr_pt)
+}
+
+play(1.0s) {
+    // Show harmonics adding up one by one
+    grow(bar1)
+    th1 -> 10.0
+}
+play(1.0s) { grow(bar2); th2 -> 15.0 }
+play(1.0s) { grow(bar3); th3 -> 20.0 }
+play(1.0s) { grow(bar4); th4 -> 25.0 }
+play(1.0s) { grow(bar5); th5 -> 30.0 }
+
+play(3.0s, rate: smooth) {
+    t -> 12.56
+    th1 -> 14.56
+    th2 -> 26.56
+    th3 -> 34.56
+    th4 -> 39.56
+    th5 -> 42.56
+}
+
+~1.0

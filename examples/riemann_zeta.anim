@@ -1,0 +1,142 @@
+// Riemann Zeta Function — Critical Strip & Zeros
+// ζ(s) = Σ 1/n^s  |  Visualizing the most important function in number theory
+
+scene {
+    bg: #000000 -> #030712,
+    tonemap: agx,
+    fps: 60,
+    blur: 3,
+    aberration: 0.3,
+    grain: 0.002
+}
+
+// Time
+t := 0.0
+
+// Camera positions
+cam_3d = camera(pos: (0, 0, 12), target: (0, 0, 0), fov: 40, ortho_blend: 1.0)
+cam_corner = camera(pos: (7, 5, 7), target: (0, 0, 0), fov: 35)
+
+// Complex plane view
+cp_ax = axes(x: -2..2:1, y: -30..30:5, size: (4, 8), ticks: true, grid: true).pos(-5, -1).stroke(#738CB88C, 1.0)
+cp_title = text("Complex s-plane", 0.26).pos(-5, 3.5).fill(#93C5FD)
+
+// Critical line
+crit_line = line((-5.5, -1), (-5.5, 3.5)).stroke(#F9E26B, 2.0).dash(8, 4).glow(0.3)
+
+// Zeta zeros on critical line (manually placed)
+zero1 = dot(pos: (-5.5, 1.78), r: 0.12).fill(#F9E26B).glow(1.0)
+zero2 = dot(pos: (-5.5, 2.80), r: 0.12).fill(#F9E26B).glow(1.0)
+zero3 = dot(pos: (-5.5, 3.33), r: 0.12).fill(#F9E26B).glow(1.0)
+zero4 = dot(pos: (-5.5, 4.07), r: 0.12).fill(#F9E26B).glow(1.0)
+zero5 = dot(pos: (-5.5, 4.40), r: 0.12).fill(#F9E26B).glow(1.0)
+zero6 = dot(pos: (-5.5, 5.01), r: 0.12).fill(#F9E26B).glow(1.0)
+zero7 = dot(pos: (-5.5, 5.51), r: 0.12).fill(#F9E26B).glow(1.0)
+zero8 = dot(pos: (-5.5, 5.88), r: 0.12).fill(#F9E26B).glow(1.0)
+zero9 = dot(pos: (-5.5, 6.64), r: 0.12).fill(#F9E26B).glow(1.0)
+zero10 = dot(pos: (-5.5, 6.93), r: 0.12).fill(#F9E26B).glow(1.0)
+
+zero_lbl1 = text("ρ₁", 0.18).pos(-5.5, 2.08).fill(#FDE047)
+zero_lbl2 = text("ρ₂", 0.18).pos(-5.5, 3.10).fill(#FDE047)
+zero_lbl3 = text("ρ₃", 0.18).pos(-5.5, 3.63).fill(#FDE047)
+zero_lbl4 = text("ρ₄", 0.18).pos(-5.5, 4.37).fill(#FDE047)
+zero_lbl5 = text("ρ₅", 0.18).pos(-5.5, 4.70).fill(#FDE047)
+zero_lbl6 = text("ρ₆", 0.18).pos(-5.5, 5.31).fill(#FDE047)
+zero_lbl7 = text("ρ₇", 0.18).pos(-5.5, 5.81).fill(#FDE047)
+zero_lbl8 = text("ρ₈", 0.18).pos(-5.5, 6.18).fill(#FDE047)
+zero_lbl9 = text("ρ₉", 0.18).pos(-5.5, 6.94).fill(#FDE047)
+zero_lbl10 = text("ρ₁₀", 0.18).pos(-5.5, 7.23).fill(#FDE047)
+
+// Trivial zeros at negative even integers
+triv1 = dot(pos: (-6.5, -1), r: 0.08).fill(#4ADE80).glow(0.5)
+triv2 = dot(pos: (-7.5, -1), r: 0.08).fill(#4ADE80).glow(0.5)
+triv3 = dot(pos: (-8.5, -1), r: 0.08).fill(#4ADE80).glow(0.5)
+triv4 = dot(pos: (-9.5, -1), r: 0.08).fill(#4ADE80).glow(0.5)
+triv5 = dot(pos: (-10.5, -1), r: 0.08).fill(#4ADE80).glow(0.5)
+
+// 3D surface plot of |ζ(s)| - simplified visual
+zeta_ax = axes(x: 0..1:0.2, y: 0..30:5, size: (6, 8), ticks: true, grid: true).pos(1, -1).stroke(#738CB88C, 1.0)
+zeta_title = text("|ζ(σ + it)| on Critical Strip", 0.26).pos(1, 3.5).fill(#38BDF8)
+
+// Surface as wireframe mesh - simplified visual
+zeta_surf = surface3d(
+    (sigma, t) => (sigma * 6 - 3, (t - 15) * 8 / 30, 10.0 / ((sigma - 1.0)^2 + 0.01) * 0.2),
+    u: 0..1, v: 0..30, nu: 30, nv: 40
+).stroke(#5280C744, 0.5).wireframe(10.0, 0.2)
+
+// Critical line on surface
+crit_on_surf = parametric_curve(
+    t => (0.5 * 6 - 3, (t - 15) * 8 / 30, 0),
+    0, 30, 100
+).pos(1, -1, 0).stroke(#F9E26B, 3.0).glow(0.5)
+
+// Phase plot: arg(ζ(s)) on critical line
+phase_ax = axes(x: 0..30:5, y: -3.14..3.14:1.57, size: (6, 3), ticks: true, grid: true).pos(1, -4.5).stroke(#738CB88C, 1.0)
+phase_title = text("arg(ζ(1/2 + it))", 0.24).pos(1, -3.0).fill(#A78BFA)
+
+// Phase curve (winds around zeros)
+phase_curve = phase_ax.plot(x => sin(x * 0.5) * 2.0, x: 0..30, samples: 300).stroke(#A78BFA, 2.0)
+
+// Titles
+title = text("Riemann Zeta Function: Critical Strip & Zeros", 0.4).pos(0, 3.3).fill(WHITE).glow(0.2)
+subtitle = text("ζ(s) = Σ 1/n^s  |  Non-trivial zeros on Re(s) = 1/2", 0.26).pos(0, 2.8).fill(#93C5FD)
+
+// Zeta function definition
+eq1 = tex(`\zeta(s) = \sum_{n=1}^{\infty} \frac{1}{n^s} = \prod_{p \text{ prime}} \frac{1}{1-p^{-s}}`, 0.55).pos(0, -3.0).fill(#58C4DD)
+eq2 = tex(`\zeta(s) = 2^s \pi^{s-1} \sin(\pi s/2) \Gamma(1-s) \zeta(1-s)\quad\text{(functional equation)}`, 0.45).pos(0, -3.7).fill(#A78BFA)
+eq3 = tex(`\text{RH: All non-trivial zeros have } \Re(s) = 1/2`, 0.5).pos(0, -4.3).fill(#FDE047).glow(0.3)
+
+// Animation
+play(1.0s) {
+    write(title)
+    fade_in(eq1, eq2, eq3)
+    create(cp_ax, zeta_ax, phase_ax)
+    fade_in(cp_title, zeta_title, phase_title)
+    create(crit_line)
+    lagged(2.0s, 0.2) {
+        grow(zero1, zero2, zero3, zero4, zero5, zero6, zero7, zero8, zero9, zero10)
+    }
+    fade_in(zero_lbl1, zero_lbl2, zero_lbl3, zero_lbl4, zero_lbl5, zero_lbl6, zero_lbl7, zero_lbl8, zero_lbl9, zero_lbl10)
+    fade_in(triv1, triv2, triv3, triv4, triv5)
+}
+
+play(1.0s) {
+    grow(crit_on_surf)
+}
+
+play(2.0s) {
+    grow(zeta_surf)
+    grow(phase_curve)
+    camera -> cam_corner
+}
+
+play(15.0s, rate: linear) {
+    t -> 15.0
+}
+
+play(2.0s) {
+    camera -> camera(pos: (10, 0, 0), target: (0, 0, 0), fov: 40, ortho_blend: 1.0)
+}
+
+play(10.0s, rate: linear) {
+    t -> 25.0
+}
+
+play(2.0s) {
+    camera -> cam_3d
+}
+
+play(10.0s, rate: linear) {
+    t -> 35.0
+}
+
+play(3.0s, rate: smooth) {
+    fade_out(zeta_surf, crit_on_surf, phase_curve, cp_ax, zeta_ax, phase_ax,
+             cp_title, zeta_title, phase_title, crit_line,
+             zero1, zero2, zero3, zero4, zero5, zero6, zero7, zero8, zero9, zero10,
+             zero_lbl1, zero_lbl2, zero_lbl3, zero_lbl4, zero_lbl5, zero_lbl6, zero_lbl7, zero_lbl8, zero_lbl9, zero_lbl10,
+             triv1, triv2, triv3, triv4, triv5,
+             title, eq1, eq2, eq3)
+}
+
+~2.0
