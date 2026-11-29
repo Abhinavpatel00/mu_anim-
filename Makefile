@@ -42,6 +42,9 @@ mu_anim: build/main.o libmu_anim.a
 test_anim: build/test_anim.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ)
 	$(CC) $^ -o $@ $(LIBS)
 
+bench_snapshot: build/bench_snapshot.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ)
+	$(CC) $^ -o $@ $(LIBS)
+
 physics_cs_demo: build/physics_cs_showcase.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ)
 	$(CC) $^ -o $@ $(LIBS)
 
@@ -92,6 +95,9 @@ build/anim_dsl_cli.o: examples/anim_dsl_cli.c Makefile | build
 build/test_anim.o: tests/test_anim.c anim.h anim_script.h Makefile | build
 	$(CC) $(CFLAGS) $(WARN) $(INCLUDE) $(DEPEND) -c $< -o $@
 
+build/bench_snapshot.o: tests/bench_snapshot.c anim.h anim_internal.h Makefile | build
+	$(CC) $(CFLAGS) $(WARN) $(INCLUDE) $(DEPEND) -c $< -o $@
+
 build/anim.o: anim.c anim.h anim_internal.h Makefile | build
 	$(CC) $(CFLAGS) $(WARN) $(INCLUDE) $(DEPEND) -c $< -o $@
 
@@ -131,6 +137,14 @@ build build/glfw build/wayland:
 check: test_anim
 	./test_anim
 
+bench: bench_snapshot
+	./bench_snapshot
+
+# Frame-level reveal verification (needs a GPU renderer; not part of `make test`).
+verify-reveals: anim_dsl
+	tools/verify_reveals.py examples/reveal_gallery.anim --rows 6 --cols 3 \
+		--row-duration 2.2 --scan-row 0 --scan-fps 30
+
 shot: mu_anim
 	./mu_anim --shot demo_shot.png --validate 1
 
@@ -138,7 +152,7 @@ video: mu_anim
 	./mu_anim --video demo.mp4
 
 clean:
-	rm -rf build libmu_anim.a mu_anim.pc mu_anim test_anim physics_cs_demo graphics_pipeline_demo uniform_circular_motion_demo quaternions_demo noise_viz_demo threed_demo anim_dsl
+	rm -rf build libmu_anim.a mu_anim.pc mu_anim test_anim bench_snapshot physics_cs_demo graphics_pipeline_demo uniform_circular_motion_demo quaternions_demo noise_viz_demo threed_demo anim_dsl
 
 mu_anim.pc: Makefile
 	@printf 'prefix=%s\nexec_prefix=$${prefix}\nlibdir=$${prefix}/lib\nincludedir=$${prefix}/include\n\nName: mu_anim\nDescription: C11 + Vulkan + Slang mathematical & technical animation engine and .anim DSL\nVersion: 1.0.0\nLibs: -L$${libdir} -lmu_anim %s\nCflags: -I$${includedir}/mu_anim\n' "$(PREFIX)" "$(LIBS)" > $@
@@ -167,4 +181,4 @@ FORCE:
 
 -include $(wildcard build/*.d build/glfw/*.d)
 
-.PHONY: all lib examples check shot video install uninstall clean shaders FORCE
+.PHONY: all lib examples check bench shot video install uninstall clean shaders FORCE

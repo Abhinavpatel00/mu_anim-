@@ -68,8 +68,15 @@ typedef struct VMobHot {
     float     sheen_angle;
     float     shadow_px;
     float     z_index;
-    float     trim_start;
-    float     trim_end;
+    float        trim_start;
+    float        trim_end;
+    bool         trim_sequential; /* reveal contours one at a time        */
+    bool         split_trim;      /* trim the stroke only (arc mask in the
+                                     shader) while the fill spans the whole
+                                     geometry, e.g. draw-and-fade effects */
+    float        trim_curvature;  /* > 0: slow the pen where |k| is large    */
+    AnimReveal   reveals[ANIM_MAX_REVEAL_LAYERS];
+    uint8_t      reveal_count;
     bool      depth_tested;
     bool      fixed_in_frame;
 
@@ -174,6 +181,7 @@ typedef struct VMobCold {
 
 typedef struct UpdaterEntry {
     bool          active;
+    uint8_t       mode;      /* AnimUpdaterMode: 0 = time-derived, 1 = simulation */
     uint32_t      target_idx;
     AnimUpdaterFn fn;
     void         *user;
@@ -243,6 +251,7 @@ struct AnimScene {
     float         ambient_phase;
     AnimColor     bg_top;
     AnimColor     bg_bot;
+    AnimColorSpace color_interp_space; /* OKLAB (native default) */
     char          cache_dir[ANIM_PATH_LEN];
     bool          has_traced_paths;
 
@@ -263,6 +272,8 @@ struct AnimScene {
     AnimCamera    saved_camera;
     bool          has_saved_camera;
     float         sim_time;
+    float         sim_accum;   /* fixed-step accumulator for simulation updaters */
+    float         sim_step;    /* deterministic simulation step (1/60 by default) */
 };
 
 /* Internal helpers shared across TUs */
@@ -288,9 +299,16 @@ void           anim__arrow_set(AnimScene *s, AnimId arrow_id, AnimVec3 a, AnimVe
 void           anim__arc_set(AnimScene *s, AnimId arc_id, float radius, float start_angle, float angle);
 void           anim__replace_from(AnimScene *s, AnimId dst, AnimId src, bool preserve_child_colors);
 void           anim__vmob_trim_range(const AnimScene *s, uint32_t mob_idx, float t0, float t1,
-                                     AnimCubic *out_cubics, uint32_t *out_cubic_count,
+                                     float curvature, AnimCubic *out_cubics, uint32_t *out_cubic_count,
                                      SubpathMeta *out_subs, uint32_t *out_sub_count,
                                      uint32_t max_cubics, uint32_t max_subs);
+/* Contour-by-contour variant: contours take equal shares of [t0,t1] and are
+ * revealed in order, each at constant arc-length speed, so a finished contour
+ * is always closed (and therefore safely fillable) before the next starts. */
+void           anim__vmob_trim_contours(const AnimScene *s, uint32_t mob_idx, float t0, float t1,
+                                        float curvature, AnimCubic *out_cubics, uint32_t *out_cubic_count,
+                                        SubpathMeta *out_subs, uint32_t *out_sub_count,
+                                        uint32_t max_cubics, uint32_t max_subs);
 void           anim__morph_vmob(AnimScene *s, AnimId dst_id, const AnimScene *snap_a, AnimId a_id,
                                 const AnimScene *snap_b, AnimId b_id, float alpha);
 AnimScene     *anim__snapshot_clone(const AnimScene *src);

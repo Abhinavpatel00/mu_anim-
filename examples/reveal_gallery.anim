@@ -1,0 +1,140 @@
+// Reveal Gallery — distinguishable, composable reveal semantics in .anim
+//
+// Every effect below is a first-class value built with compose(...), reusable
+// across shapes and rows. Nothing here is a variation of fade_in(): each row
+// exercises a different geometric rule (path reveal, opacity reveal, scale,
+// screen-space mask) and channels compose independently.
+//
+// Row 1  traditional create / outline-then-fill / draw-and-fade
+// Row 2  grow from centre / directional wipe / fill follows the pen
+// Row 3  draw then grow fill / radial / elliptical
+// Row 4  wavefront / distance field / noise dissolve
+// Row 5  one user-composed preset reused on three different geometries
+// Row 6  compound geometry: holes (contour-by-contour), open curve, merged path
+//
+// Verify frame-by-frame invariants with:
+//   tools/verify_reveals.py examples/reveal_gallery.anim --rows 6 --cols 3 \
+//       --row-duration 2.2
+
+// A solid background keeps frame-by-frame coverage measurement exact (a
+// gradient + dither would register as ink in the verification tool).
+scene {
+    bg: #070A12,
+    tonemap: agx,
+    fps: 60,
+    blur: 2,
+    grain: 0.0
+}
+
+R  = 0.46
+X1 = -3.9
+X2 =  0.0
+X3 =  3.9
+Y1 =  3.15
+Y2 =  1.77
+Y3 =  0.39
+Y4 = -0.99
+Y5 = -2.37
+Y6 = -3.75
+
+fn tri(x, y, col)  { return reg_poly(3, R).pos(x, y).fill(col, 0.92).stroke(#FFFFFFE6, 1.8) }
+fn circ(x, y, col) { return circle(R).pos(x, y).fill(col, 0.92).stroke(#FFFFFFE6, 1.8) }
+fn boxc(x, y, col) { return round_rect(1.75 * R, 1.5 * R, 0.10).pos(x, y).fill(col, 0.92).stroke(#FFFFFFE6, 1.8) }
+fn cap(txt, x, y)  { return text(txt, 0.16).pos(x, y).color(#A8B4CC) }
+
+// ---------------------------------------------------------------- effect presets
+classic_create    = reveal_path(channels: "both")
+outline_then_fill = compose(reveal_path(channels: "stroke", end: 0.55),
+                            reveal_fade(channels: "fill", start: 0.55))
+draw_and_fade     = compose(reveal_path(channels: "stroke"),
+                            reveal_fade(channels: "fill"))
+fill_follows_pen  = reveal_path(channels: "both")
+grow_eff          = reveal_grow()
+draw_then_grow    = compose(reveal_path(channels: "stroke", end: 0.6),
+                            reveal_radial(channels: "fill", start: 0.55, softness: 0.05))
+wipe_eff          = compose(reveal_wipe(direction: (1, 0), softness: 0.06, channels: "fill"),
+                            reveal_path(channels: "stroke", end: 0.35))
+radial_eff        = compose(reveal_radial(origin: (0, 0), softness: 0.05, channels: "fill"),
+                            reveal_path(channels: "stroke", end: 0.4))
+elliptic_eff      = compose(reveal_elliptical(origin: (0, 0), softness: 0.05, speed: 1.8, channels: "fill"),
+                            reveal_path(channels: "stroke", end: 0.4))
+wave_eff          = compose(reveal_wavefront(origin: (0, 0), softness: 0.09, channels: "fill"),
+                            reveal_path(channels: "stroke", end: 0.3))
+distance_eff      = compose(reveal_distance(origin: (0, 0), softness: 0.02, channels: "fill"),
+                            reveal_path(channels: "stroke", end: 0.3))
+noise_eff         = compose(reveal_noise(seed: 7, softness: 0.09, channels: "fill"),
+                            reveal_path(channels: "stroke", end: 0.25))
+ink_preset        = compose(reveal_wavefront(origin: (0, 0), softness: 0.12, speed: 1.4, channels: "fill"),
+                            reveal_stroke(),
+                            reveal_fade(start: 0.2))
+// Compound geometry.  A partial trim cannot fill a shape with holes without
+// covering them, so holes reveal through a region mask on the whole (correct)
+// geometry while the stroke draws contour by contour.  An open curve is drawn
+// but not filled mid-way; the merged union is a single contour and can be
+// wedge-filled like any closed path.
+contour_eff = compose(reveal_path(channels: "stroke", sequential: true),
+                      reveal_radial(channels: "fill", softness: 0.04))
+open_eff    = reveal_path(channels: "stroke")
+merged_eff  = reveal_path(channels: "both")
+
+// ------------------------------------------------------------------------ row 1
+r1a = circ(X1, Y1, #58C4DD)
+r1b = tri (X2, Y1, #58C4DD)
+r1c = boxc(X3, Y1, #58C4DD)
+cap("classic create", X1, Y1 - 0.70)
+cap("outline then fill", X2, Y1 - 0.70)
+cap("draw and fade together", X3, Y1 - 0.70)
+
+// ------------------------------------------------------------------------ row 2
+r2a = tri (X1, Y2, #F9E26B)
+r2b = circ(X2, Y2, #F9E26B)
+r2c = boxc(X3, Y2, #F9E26B)
+cap("grow from centre", X1, Y2 - 0.70)
+cap("directional wipe", X2, Y2 - 0.70)
+cap("fill follows the pen", X3, Y2 - 0.70)
+
+// ------------------------------------------------------------------------ row 3
+r3a = boxc(X1, Y3, #FB7185)
+r3b = circ(X2, Y3, #FB7185)
+r3c = tri (X3, Y3, #FB7185)
+cap("draw, then grow the fill", X1, Y3 - 0.70)
+cap("radial reveal", X2, Y3 - 0.70)
+cap("elliptical reveal", X3, Y3 - 0.70)
+
+// ------------------------------------------------------------------------ row 4
+r4a = circ(X1, Y4, #4ADE80)
+r4b = boxc(X2, Y4, #4ADE80)
+r4c = tri (X3, Y4, #4ADE80)
+cap("wavefront", X1, Y4 - 0.70)
+cap("distance field", X2, Y4 - 0.70)
+cap("noise dissolve", X3, Y4 - 0.70)
+
+// ------------------------------------------------------------------------ row 5
+s1 = circ(X1, Y5, #A78BFA)
+s2 = tri (X2, Y5, #A78BFA)
+s3 = boxc(X3, Y5, #A78BFA)
+cap("one preset, three shapes", X2, Y5 - 0.70)
+
+// ------------------------------------------------------------------------ row 6
+ann = annulus(0.30, R).pos(X1, Y6).fill(#22D3EE, 0.92).stroke(#FFFFFFE6, 1.8)
+opn = bezier((-0.75, -0.30) + (X2, Y6), (-0.25, 0.55) + (X2, Y6),
+             ( 0.25, -0.55) + (X2, Y6), ( 0.75, 0.30) + (X2, Y6)).stroke(#FFFFFFE6, 1.8)
+mrg = (circle(0.30).pos(X3 - 0.22, Y6) | circle(0.30).pos(X3 + 0.22, Y6)).fill(#22D3EE, 0.92).stroke(#FFFFFFE6, 1.8)
+cap("holes: stroke + region fill", X1, Y6 - 0.70)
+cap("open curve: stroke only", X2, Y6 - 0.70)
+cap("merged path: wedge fill", X3, Y6 - 0.70)
+
+play(2.2s) { apply_effect(classic_create, r1a); apply_effect(outline_then_fill, r1b); apply_effect(draw_and_fade, r1c) }
+play(2.2s) { apply_effect(grow_eff, r2a); apply_effect(wipe_eff, r2b); apply_effect(fill_follows_pen, r2c) }
+play(2.2s) { apply_effect(draw_then_grow, r3a); apply_effect(radial_eff, r3b); apply_effect(elliptic_eff, r3c) }
+play(2.2s) { apply_effect(wave_eff, r4a); apply_effect(distance_eff, r4b); apply_effect(noise_eff, r4c) }
+
+// The same composed description drives all three cells: effects are values,
+// independent of any particular shape and free of shared mutable state.
+play(2.2s) { apply_effect(ink_preset, s1, s2, s3) }
+
+// Compound geometry: per-contour timing, an open curve that must not be filled
+// mid-way, and a merged path revealed as one region.
+play(2.2s) { apply_effect(contour_eff, ann); apply_effect(open_eff, opn); apply_effect(merged_eff, mrg) }
+
+~0.4

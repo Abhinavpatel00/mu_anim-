@@ -1,8 +1,8 @@
 /*
  * tests/test_anim.c — unit + integration + headless Vulkan validation suite for mu_anim.
  */
-#include "../third_party/mu_new/external/mu_lib/mu/mu_macros.h"
-#include "../third_party/mu_new/vk.h"
+#include "../third_party/mugfx/desktop/external/mu_lib/mu/mu_macros.h"
+#include "../third_party/mugfx/desktop/vk.h"
 #include "../anim.h"
 #include "../anim_script.h"
 #include "../anim_internal.h"
@@ -87,6 +87,31 @@ static void dot_updater(AnimScene *s, AnimId target, float dt, void *user)
     ctx->order_log[(*ctx->order_len)++] = ctx->id;
 }
 
+typedef struct DeterminismCtx {
+    float    x;
+    float    sim_dt;
+    uint32_t calls;
+    uint32_t sim_steps;
+} DeterminismCtx;
+
+static void time_probe_updater(AnimScene *s, AnimId target, float dt, void *user)
+{
+    DeterminismCtx *ctx = (DeterminismCtx *)user;
+    (void)dt;
+    ctx->x = anim_scene_time(s);
+    ctx->calls++;
+    anim_move_to(s, target, ANIM_V3(ctx->x, 0.0f, 0.0f));
+}
+
+static void sim_probe_updater(AnimScene *s, AnimId target, float dt, void *user)
+{
+    DeterminismCtx *ctx = (DeterminismCtx *)user;
+    (void)s;
+    (void)target;
+    ctx->sim_dt += dt;
+    ctx->sim_steps++;
+}
+
 static void label_updater(AnimScene *s, AnimId target, float dt, void *user)
 {
     UpdaterCtx *ctx = (UpdaterCtx *)user;
@@ -137,6 +162,59 @@ static void test_custom_anim_fn(AnimScene *s, AnimId target, float alpha, void *
 
 static float test_saddle_fn(float x, float y, void *user) { (void)user; return x * x - y * y; }
 
+static float test_custom_reveal_fn(const AnimRevealContext *ctx, void *user)
+{
+    float threshold = user ? *(const float *)user : 0.0f;
+    return (ctx->position.x <= threshold) ? 1.0f : 0.0f;
+}
+
+/* --- helpers for morph topology tests ---------------------------------- */
+static void test_begin_poly(AnimScene *s, AnimId id, const float *xy, uint32_t n, bool closed)
+{
+    uint32_t i;
+    anim_vmob_begin_subpath(s, id, ANIM_V3(xy[0], xy[1], 0.0f));
+    for (i = 1u; i < n; ++i)
+        anim_vmob_line_to(s, id, ANIM_V3(xy[2u * i], xy[2u * i + 1u], 0.0f));
+    if (closed)
+        anim_vmob_close_subpath(s, id);
+}
+
+static float test_subpath_area(const AnimScene *s, AnimId id, uint32_t sub_idx)
+{
+    const VMobHot *h = anim__hot_const(s, id);
+    SubpathMeta    sm;
+    float          area = 0.0f;
+    float          fx = 0.0f, fy = 0.0f, px = 0.0f, py = 0.0f;
+    uint32_t       i, k;
+    bool           first = true;
+
+    if (!h || sub_idx >= h->subpath_count)
+        return 0.0f;
+    sm = s->subpaths[h->subpath_offset + sub_idx];
+    for (i = 0u; i < sm.cubic_count; ++i)
+    {
+        for (k = 0u; k < 4u; ++k)
+        {
+            AnimVec3 p;
+            anim__cubic_eval(s->cubics[sm.cubic_offset + i], (float)k / 3.0f, &p);
+            if (first)
+            {
+                fx = px = p.x;
+                fy = py = p.y;
+                first = false;
+            }
+            else
+            {
+                area += px * p.y - p.x * py;
+                px = p.x;
+                py = p.y;
+            }
+        }
+    }
+    area += px * fy - fx * py;
+    return 0.5f * area;
+}
+
 static AnimComplex test_complex_sq(AnimComplex z, void *user)
 {
     (void)user;
@@ -173,6 +251,753 @@ int main(void)
         CHECK(fabsf(anim_rate_eval(ANIM_RATE_SMOOTH, 1.0f) - 1.0f) < 1e-5f, "smooth(1)==1");
         CHECK(fabsf(anim_rate_eval(ANIM_RATE_THERE_AND_BACK, 0.5f) - 1.0f) < 1e-5f, "there_and_back(0.5)==1");
         CHECK(fabsf(anim_rate_eval(ANIM_RATE_THERE_AND_BACK, 1.0f)) < 1e-5f, "there_and_back(1)==0");
+    }
+
+    /* 1b. Easing semantics: endpoints, known samples, finite-difference
+       derivatives, and intentional overshoot. */
+    {
+        static const AnimRateKind kinds[] = {
+            ANIM_RATE_LINEAR, ANIM_RATE_SMOOTH, ANIM_RATE_SMOOTHERSTEP,
+            ANIM_RATE_SIGMOID, ANIM_RATE_DOUBLE_SMOOTH, ANIM_RATE_RUSH_INTO,
+            ANIM_RATE_RUSH_FROM, ANIM_RATE_THERE_AND_BACK,
+            ANIM_RATE_THERE_AND_BACK_PAUSE, ANIM_RATE_WIGGLE,
+            ANIM_RATE_LINGERING, ANIM_RATE_RUNNING_START,
+            ANIM_RATE_EASE_OUT_BACK, ANIM_RATE_EASE_IN_OUT_BACK,
+            ANIM_RATE_EASE_IN_OUT_CUBIC, ANIM_RATE_SPRING
+        };
+        size_t k;
+        for (k = 0; k < sizeof kinds / sizeof kinds[0]; ++k)
+        {
+            float v0 = anim_rate_eval(kinds[k], 0.0f);
+            float v1 = anim_rate_eval(kinds[k], 1.0f);
+            float vm = anim_rate_eval(kinds[k], 0.5f);
+            /* Pulse/oscillation curves intentionally return to 0 at t=1. */
+            bool  returns_to_start = (kinds[k] == ANIM_RATE_THERE_AND_BACK ||
+                                      kinds[k] == ANIM_RATE_THERE_AND_BACK_PAUSE ||
+                                      kinds[k] == ANIM_RATE_WIGGLE);
+            float want1 = returns_to_start ? 0.0f : 1.0f;
+            char  msg[96];
+            snprintf(msg, sizeof msg, "rate kind %d endpoint 0", (int)kinds[k]);
+            CHECK(fabsf(v0) < 1e-5f, msg);
+            snprintf(msg, sizeof msg, "rate kind %d endpoint 1", (int)kinds[k]);
+            CHECK(fabsf(v1 - want1) < 1e-5f, msg);
+            snprintf(msg, sizeof msg, "rate kind %d midpoint finite", (int)kinds[k]);
+            CHECK(isfinite(vm), msg);
+        }
+
+        /* Smootherstep == 6t^5 - 15t^4 + 10t^3 exactly. */
+        CHECK(fabsf(anim_rate_eval(ANIM_RATE_SMOOTHERSTEP, 0.25f) - 0.103515625f) < 1e-6f,
+              "smootherstep(0.25)==0.103515625");
+        CHECK(fabsf(anim_rate_eval(ANIM_RATE_SMOOTHERSTEP, 0.5f) - 0.5f) < 1e-6f,
+              "smootherstep(0.5)==0.5");
+        CHECK(fabsf(anim_rate_eval(ANIM_RATE_SMOOTHERSTEP, 0.75f) - 0.896484375f) < 1e-6f,
+              "smootherstep(0.75)==0.896484375");
+        CHECK(fabsf(anim_rate_eval(ANIM_RATE_SMOOTH, 0.3f) -
+                    anim_rate_eval(ANIM_RATE_SMOOTHERSTEP, 0.3f)) < 1e-7f,
+              "SMOOTH is the native smootherstep alias");
+
+        /* Manim sigmoid smooth matches the documented closed form. */
+        {
+            float e = 1.0f / (1.0f + expf(5.0f));
+            float u = 0.25f;
+            float s = 1.0f / (1.0f + expf(-10.0f * (u - 0.5f)));
+            float ref = (s - e) / (1.0f - 2.0f * e);
+            CHECK(fabsf(anim_rate_eval(ANIM_RATE_SIGMOID, u) - ref) < 1e-6f,
+                  "sigmoid smooth matches closed form");
+            CHECK(fabsf(anim_rate_eval_profile(ANIM_EASE_PROFILE_MANIM, ANIM_RATE_SMOOTH, u) - ref) < 1e-6f,
+                  "MANIM profile remaps smooth to sigmoid");
+            CHECK(fabsf(anim_rate_eval_profile(ANIM_EASE_PROFILE_NATIVE, ANIM_RATE_SMOOTH, u) -
+                        anim_rate_eval(ANIM_RATE_SMOOTHERSTEP, u)) < 1e-7f,
+                  "NATIVE profile keeps smootherstep");
+        }
+
+        /* Derivatives at interior points (central difference) are finite and
+           match the analytic slope for linear / smootherstep. */
+        {
+            const float h = 1e-4f;
+            float d_lin = (anim_rate_eval(ANIM_RATE_LINEAR, 0.5f + h) -
+                           anim_rate_eval(ANIM_RATE_LINEAR, 0.5f - h)) / (2.0f * h);
+            float d_s   = (anim_rate_eval(ANIM_RATE_SMOOTHERSTEP, 0.25f + h) -
+                           anim_rate_eval(ANIM_RATE_SMOOTHERSTEP, 0.25f - h)) / (2.0f * h);
+            /* smootherstep'(0.25) = 30t^2(1-t)^2 = 30*0.0625*0.5625 */
+            CHECK(fabsf(d_lin - 1.0f) < 1e-3f, "linear derivative == 1");
+            CHECK(fabsf(d_s - 1.0546875f) < 1e-3f, "smootherstep derivative at 0.25");
+        }
+
+        /* Intentional overshoot of back curves must survive clamping at the
+           task level: the function itself is not saturated in its interior. */
+        {
+            float mn = 1e9f, mx = -1e9f;
+            int   i;
+            for (i = 0; i <= 100; ++i)
+            {
+                float v = anim_rate_eval(ANIM_RATE_EASE_IN_OUT_BACK, (float)i / 100.0f);
+                mn = MU_MIN(mn, v);
+                mx = MU_MAX(mx, v);
+            }
+            CHECK(mn < -0.05f, "ease_in_out_back undershoots below 0");
+            CHECK(mx > 1.05f, "ease_in_out_back overshoots above 1");
+            CHECK(fabsf(anim_rate_eval(ANIM_RATE_EASE_IN_OUT_BACK, 0.5f) - 0.5f) < 1e-5f,
+                  "ease_in_out_back(0.5)==0.5");
+        }
+
+        /* Clamping: outside [0,1] every non-oscillating curve holds endpoint. */
+        CHECK(fabsf(anim_rate_eval(ANIM_RATE_SIGMOID, -3.0f)) < 1e-6f, "sigmoid clamps below 0");
+        CHECK(fabsf(anim_rate_eval(ANIM_RATE_SIGMOID, 9.0f) - 1.0f) < 1e-6f, "sigmoid clamps above 1");
+        CHECK(fabsf(anim_rate_eval(ANIM_RATE_EASE_IN_OUT_BACK, 2.0f) - 1.0f) < 1e-6f, "back clamps above 1");
+    }
+
+    /* 1b2. Color pipeline: transfer functions, interpolation spaces and
+       straight-alpha compositing. */
+    {
+        AnimColor brand_lin = anim_hex(0x58C4DD);
+        AnimColor brand_srgb = anim_linear_to_srgb_color(brand_lin);
+        AnimColor white = anim_rgba(1.0f, 1.0f, 1.0f, 1.0f);
+        AnimColor red   = anim_rgba(1.0f, 0.0f, 0.0f, 1.0f);
+        AnimColor blue  = anim_rgba(0.0f, 0.0f, 1.0f, 1.0f);
+
+        CHECK(fabsf(brand_srgb.r - 0.345098f) < 1e-3f &&
+              fabsf(brand_srgb.g - 0.768627f) < 1e-3f &&
+              fabsf(brand_srgb.b - 0.866667f) < 1e-3f,
+              "color: hex brand color round-trips through sRGB encode");
+        CHECK(fabsf(anim_color_luminance(white) - 1.0f) < 1e-5f,
+              "color: white luminance == 1");
+
+        {
+            AnimColor lin = anim_color_lerp_space(red, blue, 0.5f, ANIM_COLOR_SPACE_LINEAR);
+            AnimColor srgb = anim_color_lerp_space(red, blue, 0.5f, ANIM_COLOR_SPACE_SRGB);
+            AnimColor ok = anim_color_lerp_space(red, blue, 0.5f, ANIM_COLOR_SPACE_OKLAB);
+            CHECK(fabsf(lin.r - 0.5f) < 1e-5f && fabsf(lin.b - 0.5f) < 1e-5f && fabsf(lin.g) < 1e-5f,
+                  "color: linear midpoint is componentwise");
+            CHECK(srgb.r < lin.r && srgb.b < lin.b,
+                  "color: sRGB midpoint differs from linear (no double gamma)");
+            CHECK(ok.r > 0.0f && ok.g > 0.0f && ok.b > 0.0f,
+                  "color: Oklab midpoint remains perceptual");
+            CHECK(fabsf(anim_color_lerp_space(red, blue, 0.0f, ANIM_COLOR_SPACE_SRGB).r - 1.0f) < 1e-5f,
+                  "color: sRGB lerp endpoint exact");
+            CHECK(fabsf(anim_color_lerp_space(red, blue, 1.0f, ANIM_COLOR_SPACE_SRGB).b - 1.0f) < 1e-5f,
+                  "color: sRGB lerp endpoint exact (1)");
+        }
+
+        {
+            AnimColor src = anim_rgba(1.0f, 0.0f, 0.0f, 0.5f);
+            AnimColor dst = anim_rgba(0.0f, 0.0f, 1.0f, 1.0f);
+            AnimColor out = anim_color_alpha_over(src, dst, ANIM_COMPOSITE_LINEAR);
+            AnimColor srgb_out = anim_color_alpha_over(src, dst, ANIM_COMPOSITE_SRGB);
+            CHECK(fabsf(out.r - 0.5f) < 1e-5f && fabsf(out.b - 0.5f) < 1e-5f &&
+                  fabsf(out.a - 1.0f) < 1e-5f, "color: linear source-over half red over blue");
+            CHECK(fabsf(srgb_out.r - out.r) > 1e-4f, "color: sRGB compositing is distinct");
+            {
+                AnimColor clear = anim_color_alpha_over(anim_rgba(1, 1, 1, 0), dst, ANIM_COMPOSITE_LINEAR);
+                CHECK(fabsf(clear.b - 1.0f) < 1e-5f && fabsf(clear.a - 1.0f) < 1e-5f,
+                      "color: transparent source returns destination");
+            }
+        }
+
+        {
+            AnimScene *cs = anim_scene_create();
+            CHECK(anim_scene_color_interp_space(cs) == ANIM_COLOR_SPACE_OKLAB,
+                  "color: native scene interpolation defaults to Oklab");
+            anim_scene_set_color_interp_space(cs, ANIM_COLOR_SPACE_LINEAR);
+            CHECK(anim_scene_color_interp_space(cs) == ANIM_COLOR_SPACE_LINEAR,
+                  "color: scene interpolation space configurable");
+            anim_scene_destroy(cs);
+        }
+    }
+
+    /* 1c. Reveal operations are distinct, composable and pop-free. */
+    {
+        int             mode;
+        for (mode = 0; mode <= 4; ++mode)
+        {
+            AnimScene    *rs  = anim_scene_create();
+            AnimTimeline *rtl = anim_timeline_create();
+            AnimId        rm  = anim_square(rs, 1.4f);
+            AnimSpec      rsp;
+            const VMobHot *rh;
+            float          fa0, ta0;
+
+            anim_set_fill(rs, rm, ANIM_BLUE, false);
+            anim_set_stroke(rs, rm, ANIM_WHITE, 4.0f, false);
+            anim_add(rs, rm);
+            fa0 = rs->hot[rm.index].fill_color.a;
+            ta0 = rs->hot[rm.index].stroke_color.a;
+            rsp = anim_anim_reveal(rm, (AnimRevealMode)mode);
+            anim_play(rtl, rs, &rsp, 1u, 1.0f, ANIM_RATE_LINEAR);
+            anim_seek(rtl, rs, 0.5f);
+            rh = &rs->hot[rm.index];
+
+            switch ((AnimRevealMode)mode)
+            {
+            case ANIM_REVEAL_DRAW_STROKE:
+                CHECK(rh->fill_color.a < 1e-5f, "create: fill hidden while stroke draws");
+                CHECK(fabsf(rh->trim_end - 0.5f) < 0.02f, "create: stroke trims at u");
+                CHECK(rh->stroke_color.a > 0.5f * ta0, "create: stroke visible");
+                break;
+            case ANIM_REVEAL_DRAW_FILL:
+                CHECK(fabsf(rh->fill_color.a - fa0) < 1e-4f, "draw_fill: fill is full alpha");
+                CHECK(fabsf(rh->trim_end - 0.5f) < 0.02f, "draw_fill: fill reveals by trim");
+                CHECK(rh->stroke_color.a < 1e-5f, "draw_fill: stroke suppressed mid-reveal");
+                break;
+            case ANIM_REVEAL_DRAW_STROKE_AND_FILL:
+                CHECK(fabsf(rh->fill_color.a - fa0) < 1e-4f, "stroke_and_fill: fill full");
+                CHECK(rh->stroke_color.a > 0.5f * ta0, "stroke_and_fill: stroke full");
+                CHECK(fabsf(rh->trim_end - 0.5f) < 0.02f, "stroke_and_fill: both trim together");
+                break;
+            case ANIM_REVEAL_FILL_FADE:
+                CHECK(fabsf(rh->trim_end - 1.0f) < 1e-4f, "fill_fade: geometry static");
+                CHECK(fabsf(rh->fill_color.a - 0.5f * fa0) < 0.02f, "fill_fade: alpha ramps");
+                CHECK(rh->stroke_color.a > 0.5f * ta0, "fill_fade: stroke untouched");
+                break;
+            case ANIM_REVEAL_BORDER_THEN_FILL:
+                CHECK(rh->fill_color.a < 1e-5f, "border_then_fill: fill held at 0.5");
+                CHECK(rh->trim_end > 0.85f, "border_then_fill: border nearly complete");
+                anim_seek(rtl, rs, 0.80f);
+                rh = &rs->hot[rm.index];
+                CHECK(rh->fill_color.a > 0.3f * fa0, "border_then_fill: fill fades after border");
+                CHECK(fabsf(rh->trim_end - 1.0f) < 1e-4f, "border_then_fill: border complete");
+                break;
+            }
+            anim_seek(rtl, rs, 1.0f);
+            rh = &rs->hot[rm.index];
+            CHECK(fabsf(rh->fill_color.a - fa0) < 1e-4f, "reveal final: fill restored");
+            CHECK(fabsf(rh->stroke_color.a - ta0) < 1e-4f, "reveal final: stroke restored");
+            CHECK(fabsf(rh->trim_end - 1.0f) < 1e-4f, "reveal final: trim complete");
+            anim_timeline_destroy(rtl);
+            anim_scene_destroy(rs);
+        }
+
+        /* Write is not Create: fill is already substantially visible halfway. */
+        {
+            AnimScene    *ws  = anim_scene_create();
+            AnimTimeline *wtl = anim_timeline_create();
+            AnimId        wm  = anim_square(ws, 1.0f);
+            AnimSpec      wsp;
+            float         fa;
+            anim_set_fill(ws, wm, ANIM_RED, false);
+            anim_set_stroke(ws, wm, ANIM_WHITE, 3.0f, false);
+            anim_add(ws, wm);
+            fa  = ws->hot[wm.index].fill_color.a;
+            wsp = anim_anim_write(wm);
+            anim_play(wtl, ws, &wsp, 1u, 1.0f, ANIM_RATE_LINEAR);
+            anim_seek(wtl, ws, 0.5f);
+            CHECK(ws->hot[wm.index].fill_color.a > 0.2f * fa, "write: fill fades during stroke");
+            CHECK(ws->hot[wm.index].fill_color.a < 0.9f * fa, "write: fill not fully opaque mid-way");
+            anim_seek(wtl, ws, 0.2f);
+            CHECK(ws->hot[wm.index].fill_color.a < 0.1f * fa, "write: fill starts near zero");
+            anim_timeline_destroy(wtl);
+            anim_scene_destroy(ws);
+        }
+    }
+
+    /* 1e. Stroke defaults and degenerate geometry. */
+    {
+        AnimScene   *ss = anim_scene_create();
+        AnimCapStyle  cap  = ANIM_CAP_ROUND;
+        AnimJoinStyle join = ANIM_JOIN_ROUND;
+        AnimId        ln   = anim_line(ss, ANIM_V3(-1, 0, 0), ANIM_V3(1, 0, 0));
+        AnimId        shrt = anim_line(ss, ANIM_V3(0, 0, 0), ANIM_V3(1e-5f, 0, 0));
+        AnimId        cir  = anim_circle(ss, 0.6f);
+        AnimId        deg  = anim_vmob_create(ss);
+
+        CHECK(anim_get_cap_join(ss, ln, &cap, &join), "stroke: getter works");
+        CHECK(cap == ANIM_CAP_ROUND && join == ANIM_JOIN_ROUND,
+              "stroke: defaults are explicit round/round, not memset zero");
+        CHECK(fabsf(ss->hot[ln.index].stroke_width - ANIM_DEFAULT_STROKE_W) < 1e-5f,
+              "stroke: default width is explicit");
+
+        anim_set_cap_join(ss, ln, ANIM_CAP_BUTT, ANIM_JOIN_MITER, false);
+        anim_get_cap_join(ss, ln, &cap, &join);
+        CHECK(cap == ANIM_CAP_BUTT && join == ANIM_JOIN_MITER, "stroke: butt/miter selectable");
+        anim_set_cap_join(ss, ln, ANIM_CAP_SQUARE, ANIM_JOIN_BEVEL, false);
+        anim_get_cap_join(ss, ln, &cap, &join);
+        CHECK(cap == ANIM_CAP_SQUARE && join == ANIM_JOIN_BEVEL, "stroke: square/bevel selectable");
+
+        anim_set_cap_join(ss, cir, ANIM_CAP_ROUND, ANIM_JOIN_BEVEL, false);
+        anim_get_cap_join(ss, cir, &cap, &join);
+        CHECK(join == ANIM_JOIN_BEVEL, "stroke: closed-path join configurable");
+
+        /* Very short segments and a fully degenerate cubic must not crash or
+           corrupt path counts when each cap/join combination is applied. */
+        anim_set_stroke(ss, shrt, ANIM_WHITE, 2.0f, false);
+        {
+            int k;
+            for (k = 0; k < 3; ++k)
+            {
+                anim_set_cap_join(ss, shrt, (AnimCapStyle)k, (AnimJoinStyle)k, false);
+                CHECK(anim_vmob_cubic_count(ss, shrt) >= 1u, "stroke: short segment keeps path");
+            }
+        }
+
+        anim_vmob_begin_subpath(ss, deg, ANIM_ORIGIN);
+        anim_vmob_cubic_to(ss, deg, ANIM_ORIGIN, ANIM_ORIGIN, ANIM_ORIGIN);
+        anim_vmob_close_subpath(ss, deg);
+        anim_set_stroke(ss, deg, ANIM_WHITE, 1.0f, false);
+        anim_set_cap_join(ss, deg, ANIM_CAP_BUTT, ANIM_JOIN_MITER, false);
+        CHECK(anim_vmob_subpath_count(ss, deg) == 1u, "stroke: degenerate cubic subpath retained");
+        CHECK(anim_vmob_cubic_count(ss, deg) >= 1u, "stroke: degenerate cubic does not vanish");
+
+        anim_scene_destroy(ss);
+    }
+
+    /* 1c2. Composable reveal layers: region masks, path+fade composition,
+       grow, and the custom operator registry. */
+    {
+        int kind;
+        for (kind = (int)ANIM_REVEAL_KIND_RADIAL; kind <= (int)ANIM_REVEAL_KIND_VORONOI; ++kind)
+        {
+            AnimScene    *rs  = anim_scene_create();
+            AnimTimeline *rtl = anim_timeline_create();
+            AnimId        rm  = anim_circle(rs, 1.0f);
+            AnimSpec      rsp = anim_anim_reveal_kind(rm, (AnimRevealKind)kind);
+            const VMobHot *rh;
+
+            rsp.reveals[0].origin = ANIM_ORIGIN;
+            rsp.reveals[0].channels = ANIM_REVEAL_CHANNEL_FILL;
+            anim_set_fill(rs, rm, ANIM_BLUE, false);
+            anim_add(rs, rm);
+            anim_play(rtl, rs, &rsp, 1u, 1.0f, ANIM_RATE_LINEAR);
+            anim_seek(rtl, rs, 0.5f);
+            rh = &rs->hot[rm.index];
+            CHECK(rh->reveal_count == 1u && rh->reveals[0].kind == (AnimRevealKind)kind,
+                  "reveal: region layer stored for renderer");
+            CHECK(fabsf(rh->reveals[0].progress - 0.5f) < 0.02f,
+                  "reveal: region progress follows timeline");
+            CHECK(fabsf(rh->fill_color.a - anim_hex(0x58C4DD).a) < 1e-4f,
+                  "reveal: appearance is independent of geometric mask");
+            anim_seek(rtl, rs, 1.0f);
+            CHECK(rs->hot[rm.index].reveal_count == 0u, "reveal: final commit clears layer");
+            anim_timeline_destroy(rtl);
+            anim_scene_destroy(rs);
+        }
+
+        /* Path stroke + independent fill fade composition. */
+        {
+            AnimScene    *cs  = anim_scene_create();
+            AnimTimeline *ctl = anim_timeline_create();
+            AnimId        cm  = anim_circle(cs, 1.0f);
+            AnimReveal    layers[2];
+            AnimSpec      csp;
+            float         fa;
+
+            anim_set_fill(cs, cm, ANIM_RED, false);
+            anim_set_stroke(cs, cm, ANIM_WHITE, 3.0f, false);
+            anim_add(cs, cm);
+            fa = cs->hot[cm.index].fill_color.a;
+            layers[0] = anim_reveal_default(ANIM_REVEAL_KIND_PATH);
+            layers[0].channels = ANIM_REVEAL_CHANNEL_STROKE;
+            layers[0].end = 0.6f;
+            layers[1] = anim_reveal_default(ANIM_REVEAL_KIND_FILL_FADE);
+            layers[1].channels = ANIM_REVEAL_CHANNEL_FILL;
+            layers[1].start = 0.5f;
+            csp = anim_anim_reveal_layers(cm, layers, 2u);
+            anim_play(ctl, cs, &csp, 1u, 1.0f, ANIM_RATE_LINEAR);
+            anim_seek(ctl, cs, 0.3f);
+            CHECK(fabsf(cs->hot[cm.index].trim_end - 0.5f) < 0.02f,
+                  "compose: stroke path layer trims independently");
+            CHECK(cs->hot[cm.index].fill_color.a < 1e-5f,
+                  "compose: fill layer has not started");
+            anim_seek(ctl, cs, 0.75f);
+            CHECK(fabsf(cs->hot[cm.index].trim_end - 1.0f) < 1e-4f,
+                  "compose: stroke layer completes");
+            CHECK(cs->hot[cm.index].fill_color.a > 0.4f * fa &&
+                  cs->hot[cm.index].fill_color.a < 0.6f * fa,
+                  "compose: fill fades on its own schedule");
+            anim_timeline_destroy(ctl);
+            anim_scene_destroy(cs);
+        }
+
+        /* Grow from an arbitrary anchor. */
+        {
+            AnimScene    *gs  = anim_scene_create();
+            AnimTimeline *gtl = anim_timeline_create();
+            AnimId        gm  = anim_circle(gs, 1.0f);
+            AnimReveal    gr  = anim_reveal_default(ANIM_REVEAL_KIND_GROW);
+            AnimSpec      gsp;
+
+            gr.origin = ANIM_V3(2.0f, 0.0f, 0.0f);
+            anim_add(gs, gm);
+            gsp = anim_anim_reveal_op(gm, &gr);
+            anim_play(gtl, gs, &gsp, 1u, 1.0f, ANIM_RATE_LINEAR);
+            anim_seek(gtl, gs, 0.5f);
+            CHECK(fabsf(gs->hot[gm.index].scale.x - 0.5f) < 0.02f,
+                  "grow: scales from arbitrary anchor");
+            anim_timeline_destroy(gtl);
+            anim_scene_destroy(gs);
+        }
+
+        /* Custom C operator registration is explicit about CPU capability. */
+        {
+            float    threshold = 0.0f;
+            uint32_t id = anim_reveal_register_operator("test_half", test_custom_reveal_fn,
+                                                        &threshold, ANIM_REVEAL_CAP_CPU);
+            AnimReveal cr = anim_reveal_from_operator("test_half");
+            CHECK(id != 0u, "custom reveal: registration succeeds");
+            CHECK(cr.kind == ANIM_REVEAL_KIND_CUSTOM && cr.custom == test_custom_reveal_fn,
+                  "custom reveal: lookup returns callback");
+            CHECK((cr.capabilities & ANIM_REVEAL_CAP_CPU) != 0u,
+                  "custom reveal: reports CPU capability, never GPU");
+            CHECK(anim_reveal_unregister_operator(id), "custom reveal: unregister succeeds");
+            CHECK(!anim_reveal_unregister_operator(id), "custom reveal: second unregister fails");
+            CHECK(anim_reveal_from_operator("test_half").custom == NULL,
+                  "custom reveal: lookup after unregister fails loudly");
+        }
+    }
+
+    /* 1c3. Contour-by-contour reveal, defined open-curve fill behaviour, and
+       the DSL `compose` / `apply_effect` path (Level 1 + Level 2 effects). */
+    {
+        AnimScene    *qs  = anim_scene_create();
+        AnimTimeline *qtl = anim_timeline_create();
+        AnimId        qm  = anim_annulus(qs, 0.45f, 1.0f);
+        AnimReveal    qr  = anim_reveal_default(ANIM_REVEAL_KIND_PATH);
+        AnimSpec      qsp;
+        AnimCubic     qc[256];
+        SubpathMeta   qsub[16];
+        uint32_t      qcc = 0u, qsc = 0u;
+        uint32_t      qtotal = qs->hot[qm.index].subpath_count;
+
+        CHECK(qtotal == 2u, "sequential: annulus has two contours");
+        qr.flags    |= 0x1u;                  /* sequential */
+        qr.channels  = ANIM_REVEAL_CHANNEL_STROKE;
+        anim_add(qs, qm);
+        qsp = anim_anim_reveal_op(qm, &qr);
+        anim_play(qtl, qs, &qsp, 1u, 1.0f, ANIM_RATE_LINEAR);
+        anim_seek(qtl, qs, 0.25f);
+        CHECK(qs->hot[qm.index].trim_sequential, "sequential: flag reaches renderer state");
+        anim__vmob_trim_contours(qs, qm.index, 0.0f, 0.25f, 0.0f, qc, &qcc, qsub, &qsc, 256u, 16u);
+        CHECK(qsc == 1u, "sequential: only the first contour is partial");
+        CHECK(!qsub[0].closed, "sequential: a partial compound contour is not filled");
+        anim__vmob_trim_contours(qs, qm.index, 0.0f, 0.5f, 0.0f, qc, &qcc, qsub, &qsc, 256u, 16u);
+        CHECK(qsc == 1u && qsub[0].closed, "sequential: first contour closes before the next starts");
+        anim__vmob_trim_contours(qs, qm.index, 0.0f, 1.0f, 0.0f, qc, &qcc, qsub, &qsc, 256u, 16u);
+        CHECK(qsc == 2u && qsub[0].closed && qsub[1].closed,
+              "sequential: all contours closed at completion");
+        anim_timeline_destroy(qtl);
+        anim_scene_destroy(qs);
+    }
+    {
+        AnimScene    *ofs = anim_scene_create();
+        AnimTimeline *otl = anim_timeline_create();
+        AnimId        om  = anim_cubic_bezier(ofs, ANIM_V3(-1.0f, -0.5f, 0.0f), ANIM_V3(-0.4f, 1.0f, 0.0f),
+                                              ANIM_V3(0.4f, -1.0f, 0.0f), ANIM_V3(1.0f, 0.5f, 0.0f));
+        AnimReveal    orv = anim_reveal_default(ANIM_REVEAL_KIND_PATH);
+        AnimSpec      osp;
+        AnimScene    *cfs = anim_scene_create();
+        AnimTimeline *ctl2 = anim_timeline_create();
+        AnimId        cm2 = anim_circle(cfs, 1.0f);
+        AnimReveal    crv = anim_reveal_default(ANIM_REVEAL_KIND_PATH);
+        AnimSpec      csp2;
+
+        anim_set_fill(ofs, om, ANIM_RED, false);
+        anim_add(ofs, om);
+        orv.channels = ANIM_REVEAL_CHANNEL_BOTH;
+        osp = anim_anim_reveal_op(om, &orv);
+        anim_play(otl, ofs, &osp, 1u, 1.0f, ANIM_RATE_LINEAR);
+        anim_seek(otl, ofs, 0.5f);
+        CHECK(ofs->hot[om.index].fill_color.a < 1e-5f,
+              "fill safety: open curve holds fill back while partial");
+        anim_seek(otl, ofs, 0.99f);
+        CHECK(ofs->hot[om.index].fill_color.a < 0.5f,
+              "fill safety: open curve still holds fill until the contour completes");
+        anim_seek(otl, ofs, 1.0f);
+        CHECK(ofs->hot[om.index].fill_color.a > 0.9f,
+              "fill safety: completed open curve settles to its fill");
+        {
+            AnimCubic oqc[64];
+            SubpathMeta oqs[8];
+            uint32_t occ = 0u, osc = 0u;
+            anim__vmob_trim_range(ofs, om.index, 0.0f, 0.5f, 0.0f, oqc, &occ, oqs, &osc, 64u, 8u);
+            CHECK(osc == 1u && !oqs[0].closed, "fill safety: partial open contour stays open");
+            anim__vmob_trim_range(ofs, om.index, 0.0f, 1.0f, 0.0f, oqc, &occ, oqs, &osc, 64u, 8u);
+            CHECK(osc == 1u && oqs[0].closed, "fill safety: completed open contour closes on its chord");
+        }
+
+        anim_set_fill(cfs, cm2, ANIM_BLUE, false);
+        anim_add(cfs, cm2);
+        crv.channels = ANIM_REVEAL_CHANNEL_BOTH;
+        csp2 = anim_anim_reveal_op(cm2, &crv);
+        anim_play(ctl2, cfs, &csp2, 1u, 1.0f, ANIM_RATE_LINEAR);
+        anim_seek(ctl2, cfs, 0.5f);
+        CHECK(cfs->hot[cm2.index].fill_color.a > 0.3f && cfs->hot[cm2.index].fill_color.a < 0.7f,
+              "fill follows pen: single closed contour fills with the reveal");
+        anim_timeline_destroy(otl);
+        anim_scene_destroy(ofs);
+        anim_timeline_destroy(ctl2);
+        anim_scene_destroy(cfs);
+    }
+    {
+        /* Two region layers must both reach the renderer (two GPU masks). */
+        AnimScene    *ms  = anim_scene_create();
+        AnimTimeline *mtl = anim_timeline_create();
+        AnimId        mm  = anim_circle(ms, 1.0f);
+        AnimReveal    ml[2];
+        AnimSpec      msp;
+
+        anim_add(ms, mm);
+        ml[0] = anim_reveal_default(ANIM_REVEAL_KIND_RADIAL);
+        ml[1] = anim_reveal_default(ANIM_REVEAL_KIND_WAVEFRONT);
+        ml[0].softness = 0.02f;
+        ml[1].softness = 0.07f;
+        msp = anim_anim_reveal_layers(mm, ml, 2u);
+        anim_play(mtl, ms, &msp, 1u, 1.0f, ANIM_RATE_LINEAR);
+        anim_seek(mtl, ms, 0.5f);
+        CHECK(ms->hot[mm.index].reveal_count == 2u, "compose: both region layers survive");
+        CHECK(ms->hot[mm.index].reveals[0].kind == ANIM_REVEAL_KIND_RADIAL &&
+              ms->hot[mm.index].reveals[1].kind == ANIM_REVEAL_KIND_WAVEFRONT,
+              "compose: region layer kinds preserved in order");
+        anim_timeline_destroy(mtl);
+        anim_scene_destroy(ms);
+    }
+    {
+        AnimScene     *ds  = anim_scene_create();
+        AnimTimeline  *dtl = anim_timeline_create();
+        AnimScript    *dsc = anim_script_create();
+        AnimScriptOpts dop;
+        bool           ok;
+
+        ok = anim_script_exec_string(dsc, ds, dtl,
+            "scene { bg: #000000, fps: 30 }\n"
+            "ink = compose(reveal_path(channels: \"stroke\"), "
+            "reveal_fade(channels: \"fill\", start: 0.5))\n"
+            "c = circle(1.0).fill(BLUE).stroke(WHITE, 2.0)\n"
+            "play(2s, linear) { apply_effect(ink, c) }\n",
+            "reveal_dsl.anim", &dop);
+        CHECK(ok, "DSL: compose + apply_effect parses and runs");
+        if (!ok)
+            fprintf(stderr, "DSL reveal error: %s\n", anim_script_error(dsc));
+        CHECK(fabsf(anim_timeline_duration(dtl) - 2.0f) < 1e-3f, "DSL: effect keeps play duration");
+        anim_script_destroy(dsc);
+        anim_timeline_destroy(dtl);
+        anim_scene_destroy(ds);
+    }
+    {
+        /* Level 3 from the DSL: a C-registered operator used by name. */
+        float          cut = 0.0f;
+        uint32_t       op = anim_reveal_register_operator("dsl_cut", test_custom_reveal_fn,
+                                                          &cut, ANIM_REVEAL_CAP_CPU);
+        AnimScene     *cs2 = anim_scene_create();
+        AnimTimeline  *tl2 = anim_timeline_create();
+        AnimScript    *scr = anim_script_create();
+        bool           ok2;
+        AnimId         cm3;
+
+        ok2 = anim_script_exec_string(scr, cs2, tl2,
+            "scene { bg: #000000, fps: 30 }\n"
+            "c = circle(1.0).fill(BLUE).stroke(WHITE, 2.0)\n"
+            "play(2s, linear) { apply_effect(reveal_operator(\"dsl_cut\"), c) }\n",
+            "reveal_op.anim", NULL);
+        CHECK(ok2, "DSL: reveal_operator() accepts a registered C operator");
+        if (!ok2)
+            fprintf(stderr, "DSL operator error: %s\n", anim_script_error(scr));
+        cm3 = ANIM_ID_NIL;
+        for (uint32_t i = 1u; i < cs2->mob_used; ++i)
+            if (cs2->hot[i].alive && cs2->hot[i].subpath_count > 0u)
+            {
+                cm3 = (AnimId){ i, cs2->hot[i].gen };
+                break;
+            }
+        CHECK(ANIM_ID_VALID(cm3), "DSL: circle exists in the scene");
+        anim_seek(tl2, cs2, 1.0f);
+        CHECK(cs2->hot[cm3.index].reveal_count == 1u &&
+              cs2->hot[cm3.index].reveals[0].custom == test_custom_reveal_fn,
+              "DSL: custom layer carries the CPU callback");
+        CHECK((cs2->hot[cm3.index].reveals[0].capabilities & ANIM_REVEAL_CAP_GPU) == 0u,
+              "DSL: custom layer never claims GPU execution");
+        anim_script_destroy(scr);
+        anim_timeline_destroy(tl2);
+        anim_scene_destroy(cs2);
+        anim_reveal_unregister_operator(op);
+    }
+
+    /* 1c4. Curvature-aware pen speed: v(s) = v0 / (1 + lambda|k(s)|) makes the
+       pen cover less ground per unit progress where the curve bends. */
+    {
+        AnimScene  *ks = anim_scene_create();
+        AnimId      km = anim_cubic_bezier(ks, ANIM_V3(-1.0f, -0.7f, 0.0f), ANIM_V3(-0.2f, 1.6f, 0.0f),
+                                           ANIM_V3(0.2f, -1.6f, 0.0f), ANIM_V3(1.0f, 0.7f, 0.0f));
+        AnimCubic   kc[64];
+        SubpathMeta ksub[4];
+        float       step_plain[9], step_curv[9];
+        float       mn_p = 1e30f, mx_p = 0.0f, mn_c = 1e30f, mx_c = 0.0f;
+        AnimVec3    prev;
+        uint32_t    i;
+
+        for (i = 0u; i < 9u; ++i)
+        {
+            float     u0 = (float)i / 10.0f;
+            float     u1 = (float)(i + 1u) / 10.0f;
+            uint32_t  cc = 0u, sc2 = 0u;
+            AnimVec3  pa, pb;
+            float     d;
+
+            anim__vmob_trim_range(ks, km.index, 0.0f, u1, 0.0f, kc, &cc, ksub, &sc2, 64u, 4u);
+            pa = kc[cc - 1u].p3;
+            anim__vmob_trim_range(ks, km.index, 0.0f, u0, 0.0f, kc, &cc, ksub, &sc2, 64u, 4u);
+            prev = (i == 0u) ? kc[0].p0 : kc[cc - 1u].p3;
+            d = sqrtf((pa.x - prev.x) * (pa.x - prev.x) + (pa.y - prev.y) * (pa.y - prev.y));
+            step_plain[i] = d;
+
+            anim__vmob_trim_range(ks, km.index, 0.0f, u1, 8.0f, kc, &cc, ksub, &sc2, 64u, 4u);
+            pb = kc[cc - 1u].p3;
+            anim__vmob_trim_range(ks, km.index, 0.0f, u0, 8.0f, kc, &cc, ksub, &sc2, 64u, 4u);
+            prev = (i == 0u) ? kc[0].p0 : kc[cc - 1u].p3;
+            step_curv[i] = sqrtf((pb.x - prev.x) * (pb.x - prev.x) + (pb.y - prev.y) * (pb.y - prev.y));
+
+            if (step_plain[i] < mn_p) mn_p = step_plain[i];
+            if (step_plain[i] > mx_p) mx_p = step_plain[i];
+            if (step_curv[i] < mn_c) mn_c = step_curv[i];
+            if (step_curv[i] > mx_c) mx_c = step_curv[i];
+        }
+        /* Plain arc-length reveal: near-constant speed along the curve. */
+        CHECK(mx_p / MU_MAX(mn_p, 1e-6f) < 1.12f,
+              "curvature: plain reveal moves at near-constant speed");
+        /* Curvature-aware reveal: clear speed variation, monotone progress. */
+        CHECK(mx_c / MU_MAX(mn_c, 1e-6f) > 1.5f,
+              "curvature: pen slows in high-curvature regions");
+        {
+            uint32_t cc = 0u, sc2 = 0u;
+            anim__vmob_trim_range(ks, km.index, 0.0f, 0.5f, 8.0f, kc, &cc, ksub, &sc2, 64u, 4u);
+            CHECK(cc > 0u && !ksub[0].closed, "curvature: partial open curve stays open");
+            anim__vmob_trim_range(ks, km.index, 0.0f, 1.0f, 8.0f, kc, &cc, ksub, &sc2, 64u, 4u);
+            CHECK(fabsf(kc[cc - 1u].p3.x - 1.0f) < 1e-3f && fabsf(kc[cc - 1u].p3.y - 0.7f) < 1e-3f,
+                  "curvature: full reveal still ends at the curve end");
+        }
+        anim_scene_destroy(ks);
+    }
+
+    /* 1d. Morph correspondence: subpath counts, curve counts, winding,
+       closed/open topology, and local/world frame handling. */
+    {
+        AnimScene *ma = anim_scene_create();
+        AnimScene *mb = anim_scene_create();
+        AnimId     a  = anim_vmob_create(ma);
+        AnimId     b  = anim_vmob_create(mb);
+        float      a0[] = { -3.0f,-0.5f, -2.0f,-0.5f, -2.0f,0.5f, -3.0f,0.5f };
+        float      a1[] = {  2.0f,-0.5f,  3.0f,-0.5f,  3.0f,0.5f,  2.0f,0.5f };
+        float      b0[] = { -3.0f,-0.5f, -2.0f,0.5f, -3.0f,0.5f };
+        float      b1[] = { -0.5f,-0.5f,  0.5f,0.5f, -0.5f,0.5f };
+        float      b2[] = {  2.0f, 0.5f,  3.0f,-0.5f,  2.0f,-0.5f };
+        AnimScene *snap_a, *snap_b;
+        const VMobHot *mh;
+        uint32_t i;
+
+        test_begin_poly(ma, a, a0, 4u, true);
+        test_begin_poly(ma, a, a1, 4u, true);
+        test_begin_poly(mb, b, b0, 3u, true);
+        test_begin_poly(mb, b, b1, 3u, true);
+        test_begin_poly(mb, b, b2, 3u, true);
+        snap_a = anim__snapshot_clone(ma);
+        snap_b = anim__snapshot_clone(mb);
+
+        anim__morph_vmob(ma, a, snap_a, a, snap_b, b, 0.5f);
+        mh = anim__hot_const(ma, a);
+        CHECK(mh && mh->subpath_count == 3u, "morph: unequal subpath counts expand to max");
+        if (mh && mh->subpath_count == 3u)
+        {
+            uint32_t c0 = ma->subpaths[mh->subpath_offset + 0u].cubic_count;
+            uint32_t c1 = ma->subpaths[mh->subpath_offset + 1u].cubic_count;
+            uint32_t c2 = ma->subpaths[mh->subpath_offset + 2u].cubic_count;
+            CHECK(c0 == 4u && c1 == 4u, "morph: paired subpaths equalize curve count by splitting");
+            CHECK(c2 == 3u, "morph: unmatched subpath keeps its own curve count");
+            for (i = 0u; i < 3u; ++i)
+            {
+                SubpathMeta sm = ma->subpaths[mh->subpath_offset + i];
+                uint32_t k;
+                for (k = 0u; k < sm.cubic_count; ++k)
+                {
+                    AnimCubic cc = ma->cubics[sm.cubic_offset + k];
+                    CHECK(isfinite(cc.p0.x) && isfinite(cc.p0.y) &&
+                          isfinite(cc.p3.x) && isfinite(cc.p3.y), "morph: finite geometry");
+                }
+            }
+        }
+
+        anim__snapshot_free(snap_a);
+        anim__snapshot_free(snap_b);
+
+        /* Reversed winding: half-way between CCW and CW squares must stay a
+           real square (positive area), not collapse into a bow-tie. */
+        anim_scene_clear(ma);
+        anim_scene_clear(mb);
+        {
+            float ccw[] = { -1.0f,-1.0f,  1.0f,-1.0f,  1.0f,1.0f, -1.0f,1.0f };
+            float cw[]  = { -1.0f,-1.0f, -1.0f,1.0f,  1.0f,1.0f,  1.0f,-1.0f };
+            a = anim_vmob_create(ma);
+            b = anim_vmob_create(mb);
+            test_begin_poly(ma, a, ccw, 4u, true);
+            test_begin_poly(mb, b, cw, 4u, true);
+            snap_a = anim__snapshot_clone(ma);
+            snap_b = anim__snapshot_clone(mb);
+            anim__morph_vmob(ma, a, snap_a, a, snap_b, b, 0.5f);
+            {
+                float area = test_subpath_area(ma, a, 0u);
+                CHECK(area > 3.0f && area < 5.0f, "morph: reversed winding aligned without collapse");
+            }
+            anim__snapshot_free(snap_a);
+            anim__snapshot_free(snap_b);
+        }
+
+        /* Closed A vs open B: result remains closed and finite. */
+        anim_scene_clear(ma);
+        anim_scene_clear(mb);
+        {
+            float closed[] = { -1.0f,-1.0f, 1.0f,-1.0f, 1.0f,1.0f, -1.0f,1.0f };
+            float open[]   = { -1.0f,0.0f,  0.0f,1.0f,  1.0f,0.0f,  0.0f,-1.0f };
+            a = anim_vmob_create(ma);
+            b = anim_vmob_create(mb);
+            test_begin_poly(ma, a, closed, 4u, true);
+            test_begin_poly(mb, b, open, 4u, false);
+            snap_a = anim__snapshot_clone(ma);
+            snap_b = anim__snapshot_clone(mb);
+            anim__morph_vmob(ma, a, snap_a, a, snap_b, b, 0.5f);
+            mh = anim__hot_const(ma, a);
+            CHECK(mh && mh->subpath_count == 1u, "morph: closed/open topology keeps one subpath");
+            CHECK(ma->subpaths[mh->subpath_offset].closed, "morph: closed/open result is closed");
+            {
+                SubpathMeta sm = ma->subpaths[mh->subpath_offset];
+                AnimCubic  cc = ma->cubics[sm.cubic_offset];
+                CHECK(isfinite(cc.p0.x) && isfinite(cc.p3.y), "morph: closed/open geometry finite");
+            }
+            anim__snapshot_free(snap_a);
+            anim__snapshot_free(snap_b);
+        }
+
+        /* Local geometry is not baked when both sources already share the
+           destination frame; alpha=0 reproduces A world, alpha=1 B world. */
+        anim_scene_clear(ma);
+        anim_scene_clear(mb);
+        {
+            float pa[] = { 5.0f,5.0f, 6.0f,5.0f, 6.0f,6.0f, 5.0f,6.0f };
+            float pb[] = { -5.0f,-5.0f, -4.0f,-5.0f, -4.0f,-4.0f, -5.0f,-4.0f };
+            a = anim_vmob_create(ma);
+            b = anim_vmob_create(mb);
+            test_begin_poly(ma, a, pa, 4u, true);
+            test_begin_poly(mb, b, pb, 4u, true);
+            anim_set_pos(ma, a, ANIM_V3(1.0f, 2.0f, 0.0f));
+            anim_set_pos(mb, b, ANIM_V3(-1.0f, 0.0f, 0.0f));
+            snap_a = anim__snapshot_clone(ma);
+            snap_b = anim__snapshot_clone(mb);
+            anim__morph_vmob(ma, a, snap_a, a, snap_b, b, 0.0f);
+            mh = anim__hot_const(ma, a);
+            {
+                AnimCubic cc = ma->cubics[ma->subpaths[mh->subpath_offset].cubic_offset];
+                CHECK(fabsf(cc.p0.x - 6.0f) < 1e-4f && fabsf(cc.p0.y - 7.0f) < 1e-4f,
+                      "morph: alpha=0 reproduces A world geometry");
+            }
+            anim__morph_vmob(ma, a, snap_a, a, snap_b, b, 1.0f);
+            mh = anim__hot_const(ma, a);
+            {
+                AnimCubic cc = ma->cubics[ma->subpaths[mh->subpath_offset].cubic_offset];
+                CHECK(fabsf(cc.p0.x + 6.0f) < 1e-4f && fabsf(cc.p0.y + 5.0f) < 1e-4f,
+                      "morph: alpha=1 reproduces B world geometry");
+            }
+            anim__snapshot_free(snap_a);
+            anim__snapshot_free(snap_b);
+        }
+
+        anim_scene_destroy(ma);
+        anim_scene_destroy(mb);
     }
 
     s = anim_scene_create();
@@ -312,6 +1137,56 @@ int main(void)
         CHECK(fabsf(anim_tracker_get(s, tr) - (-1.5f)) < 1e-4f, "backward seek restored tracker to -1.5");
         anim_seek(tl, s, 2.75f);
         CHECK(fabsf(anim_tracker_get(s, tr) - 1.5f) < 1e-4f, "forward seek placed tracker at 1.5");
+
+        /* 5b. Deterministic evaluation: same timestamp => identical state,
+           independent of request order; simulation updaters use a fixed step. */
+        {
+            AnimScene    *ds  = anim_scene_create();
+            AnimTimeline *dtl = anim_timeline_create();
+            AnimId        probe = anim_dot(ds, ANIM_ORIGIN, 0.08f);
+            DeterminismCtx tctx = { 0 };
+            DeterminismCtx sctx = { 0 };
+            AnimSpec       mv[1];
+            float          x_a, x_b, x_c;
+
+            anim_add(ds, probe);
+            anim_add_updater_ex(ds, probe, time_probe_updater, &tctx, NULL, 0u, NULL, 0u,
+                                ANIM_UPDATER_TIME_DERIVED);
+            mv[0] = anim_anim_shift(probe, ANIM_V3(1.0f, 0.0f, 0.0f));
+            anim_play(dtl, ds, mv, 1u, 1.0f, ANIM_RATE_LINEAR);
+
+            anim_seek(dtl, ds, 0.6f);
+            x_a = tctx.x;
+            anim_seek(dtl, ds, 0.2f);
+            anim_seek(dtl, ds, 0.6f);
+            x_b = tctx.x;
+            anim_seek(dtl, ds, 0.6f);
+            x_c = tctx.x;
+            CHECK(fabsf(x_a - 0.6f) < 1e-4f, "determinism: time updater sees absolute time");
+            CHECK(fabsf(x_a - x_b) < 1e-6f && fabsf(x_a - x_c) < 1e-6f,
+                  "determinism: repeated/out-of-order seeks are identical");
+
+            anim_timeline_destroy(dtl);
+            anim_scene_destroy(ds);
+
+            {
+                AnimScene *ds2 = anim_scene_create();
+                AnimId     p2  = anim_dot(ds2, ANIM_ORIGIN, 0.08f);
+                anim_add(ds2, p2);
+                anim_add_updater_ex(ds2, p2, sim_probe_updater, &sctx, NULL, 0u, NULL, 0u,
+                                    ANIM_UPDATER_SIMULATION);
+                anim_scene_set_fixed_step(ds2, 1.0f / 60.0f);
+                anim_eval_updaters(ds2, 0.5f);
+                CHECK(sctx.sim_steps == 30u, "determinism: 0.5s => exactly 30 fixed steps");
+                CHECK(fabsf(sctx.sim_dt - 0.5f) < 1e-4f, "determinism: fixed step schedule sums to dt");
+                {
+                    uint32_t before = sctx.sim_steps;
+                    anim_eval_updaters(ds2, 0.0f);
+                    CHECK(sctx.sim_steps == before, "determinism: zero dt does not invent a step");
+                }
+                anim_scene_destroy(ds2);
+            }
+        }
 
         /* 6. Headless Vulkan rendering + validation check */
         gpu = gpu_create(&(GpuDesc){

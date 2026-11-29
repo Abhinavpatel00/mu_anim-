@@ -176,7 +176,8 @@ typedef enum ValKind {
     VAL_RANGE,
     VAL_BAG,
     VAL_FN,
-    VAL_PAIR_COL
+    VAL_PAIR_COL,
+    VAL_REVEAL /* one composable reveal layer (first-class effect value) */
 } ValKind;
 
 typedef struct Val Val;
@@ -217,6 +218,7 @@ struct Val {
         ValBag        bag;
         ScriptFn     *fn;
         struct { AnimColor c0, c1; } pair_col;
+        AnimReveal    reveal;
     } u;
 };
 
@@ -1514,6 +1516,7 @@ static Val val_mob(AnimId id)              { Val v = { .kind = VAL_MOB }; v.u.mo
 static Val val_trk(AnimTrackerId tid)      { Val v = { .kind = VAL_TRACKER }; v.u.tracker = tid; return v; }
 static Val val_cam(AnimCamera c)           { Val v = { .kind = VAL_CAM }; v.u.cam = c; return v; }
 static Val val_rate(AnimRateKind r)        { Val v = { .kind = VAL_RATE }; v.u.rate = r; return v; }
+static Val val_reveal(AnimReveal r)        { Val v = { .kind = VAL_REVEAL }; v.u.reveal = r; return v; }
 
 static double as_num(AnimScript *sc, Val v, double def_v)
 {
@@ -2295,6 +2298,108 @@ static void push_play_spec_ex(AnimScript *sc, AnimSpec sp, const char *const *ar
     if (arg_get(arg_names, args, NULL, ac, 99u, "lag", &vl, NULL))
         sp = anim_spec_with_lag(sp, (float)as_num(sc, vl, -1.0));
     push_play_spec(sc, sp);
+}
+
+/* ------------------------------------------- Composable reveal DSL helpers */
+
+static uint8_t dsl_reveal_channels(Val v, uint8_t def)
+{
+    if (v.kind == VAL_STR)
+    {
+        if (str_eq(v.u.str, "stroke")) return ANIM_REVEAL_CHANNEL_STROKE;
+        if (str_eq(v.u.str, "fill"))   return ANIM_REVEAL_CHANNEL_FILL;
+        if (str_eq(v.u.str, "both"))   return ANIM_REVEAL_CHANNEL_BOTH;
+    }
+    if (v.kind == VAL_NUM) return (uint8_t)(int)v.u.num;
+    return def;
+}
+
+/* Reads the shared reveal keyword set so every operator accepts the same
+ * parameters; unknown names are ignored, bad types fall back to defaults. */
+static AnimReveal dsl_reveal_from_args(AnimScript *sc, AnimRevealKind kind,
+                                       const Expr *const *raw_args,
+                                       const char *const *arg_names,
+                                       const Val *args, uint32_t ac)
+{
+    AnimReveal r = anim_reveal_default(kind);
+    Val        v;
+    uint32_t   pos = 0u;
+
+    (void)raw_args;
+    if (arg_get(arg_names, args, NULL, ac, pos++, "origin", &v, NULL))
+        r.origin = as_vec(sc, v, r.origin);
+    if (arg_get(arg_names, args, NULL, ac, 99u, "direction", &v, NULL))
+        r.direction = as_vec(sc, v, r.direction);
+    if (arg_get(arg_names, args, NULL, ac, 99u, "softness", &v, NULL))
+        r.softness = (float)as_num(sc, v, (double)r.softness);
+    if (arg_get(arg_names, args, NULL, ac, 99u, "speed", &v, NULL))
+        r.speed = (float)as_num(sc, v, (double)r.speed);
+    if (arg_get(arg_names, args, NULL, ac, 99u, "angle", &v, NULL))
+        r.angle = (float)as_num(sc, v, (double)r.angle);
+    if (arg_get(arg_names, args, NULL, ac, 99u, "start", &v, NULL))
+        r.start = MU_CLAMP((float)as_num(sc, v, 0.0), 0.0f, 1.0f);
+    if (arg_get(arg_names, args, NULL, ac, 99u, "end", &v, NULL))
+        r.end = MU_CLAMP((float)as_num(sc, v, 1.0), 0.0f, 1.0f);
+    if (arg_get(arg_names, args, NULL, ac, 99u, "channels", &v, NULL))
+        r.channels = dsl_reveal_channels(v, r.channels);
+    if (arg_get(arg_names, args, NULL, ac, 99u, "seed", &v, NULL))
+        r.seed = (uint32_t)as_num(sc, v, 0.0);
+    if (arg_get(arg_names, args, NULL, ac, 99u, "sequential", &v, NULL) && as_bool(sc, v))
+        r.flags |= 0x1u;
+    if (arg_get(arg_names, args, NULL, ac, 99u, "curvature", &v, NULL))
+    {
+        /* Slows the pen where |k| is large: v(s) = v0 / (1 + lambda |k|). */
+        r.flags |= 0x2u;
+        r.speed  = MU_MAX((float)as_num(sc, v, 2.0), 0.0f);
+    }
+    if (r.end <= r.start)
+        r.end = MU_MIN(r.start + 1e-3f, 1.0f);
+    return r;
+}
+
+/* Flatten a reveal, a list of reveals, or a bag's `layers` into `out`. */
+static uint32_t dsl_collect_reveals(const Val *v, AnimReveal *out, uint32_t max)
+{
+    uint32_t n = 0u, i;
+
+    if (!v)
+        return 0u;
+    if (v->kind == VAL_REVEAL)
+    {
+        if (max > 0u)
+            out[0] = v->u.reveal;
+        return 1u;
+    }
+    if (v->kind == VAL_LIST)
+    {
+        for (i = 0u; i < v->u.list.count && n < max; ++i)
+            n += dsl_collect_reveals(&v->u.list.items[i], out + n, max - n);
+        return n;
+    }
+    if (v->kind == VAL_BAG)
+    {
+        Val inner;
+        if (bag_get(&v->u.bag, "layers", &inner))
+            return dsl_collect_reveals(&inner, out, max);
+        if (bag_get(&v->u.bag, "reveal", &inner))
+            return dsl_collect_reveals(&inner, out, max);
+    }
+    return 0u;
+}
+
+static bool dsl_reveal_name_kind(const char *name, AnimRevealKind *out)
+{
+    if (str_eq(name, "path") || str_eq(name, "stroke")) { *out = ANIM_REVEAL_KIND_PATH; return true; }
+    if (str_eq(name, "fade") || str_eq(name, "fill"))    { *out = ANIM_REVEAL_KIND_FILL_FADE; return true; }
+    if (str_eq(name, "grow") || str_eq(name, "scale"))   { *out = ANIM_REVEAL_KIND_GROW; return true; }
+    if (str_eq(name, "radial"))                           { *out = ANIM_REVEAL_KIND_RADIAL; return true; }
+    if (str_eq(name, "elliptical") || str_eq(name, "ellipse")) { *out = ANIM_REVEAL_KIND_ELLIPTICAL; return true; }
+    if (str_eq(name, "wipe"))                             { *out = ANIM_REVEAL_KIND_WIPE; return true; }
+    if (str_eq(name, "distance") || str_eq(name, "sdf"))  { *out = ANIM_REVEAL_KIND_DISTANCE; return true; }
+    if (str_eq(name, "wavefront") || str_eq(name, "wave")) { *out = ANIM_REVEAL_KIND_WAVEFRONT; return true; }
+    if (str_eq(name, "noise") || str_eq(name, "dissolve")) { *out = ANIM_REVEAL_KIND_NOISE; return true; }
+    if (str_eq(name, "voronoi") || str_eq(name, "seeds"))   { *out = ANIM_REVEAL_KIND_VORONOI; return true; }
+    return false;
 }
 
 static Val eval_builtin(AnimScript *sc, const char *name, const Expr *const *raw_args,
@@ -4310,6 +4415,80 @@ static Val eval_builtin(AnimScript *sc, const char *name, const Expr *const *raw
         return args[0];
     }
 
+    /* ---- Composable reveal effects (first-class, usable outside `play`) ---- */
+    if ((str_eq(name, "reveal") && ac >= 1) ||
+        str_eq(name, "reveal_path") || str_eq(name, "reveal_stroke") ||
+        str_eq(name, "reveal_fade") || str_eq(name, "reveal_fill") ||
+        str_eq(name, "reveal_grow") || str_eq(name, "reveal_radial") ||
+        str_eq(name, "reveal_elliptical") || str_eq(name, "reveal_wipe") ||
+        str_eq(name, "reveal_distance") || str_eq(name, "reveal_wavefront") ||
+        str_eq(name, "reveal_noise") || str_eq(name, "reveal_voronoi"))
+    {
+        AnimRevealKind kind = ANIM_REVEAL_KIND_PATH;
+
+        if (str_eq(name, "reveal"))
+        {
+            if (args[0].kind != VAL_STR || !dsl_reveal_name_kind(args[0].u.str, &kind))
+            {
+                sc_error(sc, line, "reveal: unknown kind (use path, fade, grow, radial, elliptical, wipe, distance, wavefront, noise)");
+                return val_nil();
+            }
+            /* Drop the kind argument: remaining positionals / keywords apply. */
+            return val_reveal(dsl_reveal_from_args(sc, kind, raw_args ? raw_args + 1 : NULL,
+                                                   arg_names ? arg_names + 1 : NULL,
+                                                   ac > 1u ? args + 1 : NULL, ac - 1u));
+        }
+        if (!dsl_reveal_name_kind(name + 7, &kind))
+            kind = ANIM_REVEAL_KIND_PATH;
+        return val_reveal(dsl_reveal_from_args(sc, kind, raw_args, arg_names, args, ac));
+    }
+    if ((str_eq(name, "reveal_operator") || str_eq(name, "custom_reveal")) && ac >= 1)
+    {
+        const char *op = as_str(args[0]) ? as_str(args[0]) : "";
+        AnimReveal  r  = anim_reveal_from_operator(op);
+        AnimReveal  shaped = dsl_reveal_from_args(sc, ANIM_REVEAL_KIND_CUSTOM, raw_args, arg_names, args, ac);
+        if (!r.custom)
+        {
+            sc_error(sc, line, "%s: reveal operator '%s' is not registered", name, op);
+            return val_nil();
+        }
+        r.channels     = shaped.channels;
+        r.start        = shaped.start;
+        r.end          = shaped.end;
+        r.origin       = shaped.origin;
+        r.direction    = shaped.direction;
+        r.softness     = shaped.softness;
+        r.speed        = shaped.speed;
+        r.angle        = shaped.angle;
+        r.seed         = shaped.seed;
+        r.flags       |= shaped.flags;
+        r.capabilities = ANIM_REVEAL_CAP_CPU;
+        return val_reveal(r);
+    }
+    if (str_eq(name, "compose") && ac >= 1)
+    {
+        AnimReveal layers[ANIM_MAX_REVEAL_LAYERS];
+        uint32_t   n = 0u, i;
+        Val        list;
+
+        for (i = 0u; i < ac; ++i)
+            if (!arg_names || !arg_names[i])
+                n += dsl_collect_reveals(&args[i], layers + n, ANIM_MAX_REVEAL_LAYERS - n);
+        if (n == 0u)
+        {
+            sc_error(sc, line, "compose: expected at least one reveal layer");
+            return val_nil();
+        }
+        if (n > ANIM_MAX_REVEAL_LAYERS)
+            sc_error(sc, line, "compose: at most %d layers per effect", ANIM_MAX_REVEAL_LAYERS);
+        list.kind = VAL_LIST;
+        list.u.list.count = MU_MIN(n, (uint32_t)ANIM_MAX_REVEAL_LAYERS);
+        list.u.list.items = (Val *)sc_alloc(sc, list.u.list.count * sizeof(Val));
+        for (i = 0u; i < list.u.list.count; ++i)
+            list.u.list.items[i] = val_reveal(layers[i]);
+        return list;
+    }
+
     /* ---- Timeline Animations (when inside `play` / `lagged` / `sequence` / `at`) ---- */
     if (sc->in_play)
     {
@@ -4327,6 +4506,43 @@ static Val eval_builtin(AnimScript *sc, const char *name, const Expr *const *raw
         if (str_eq(name, "transform_matching_shapes") && ac >= 2)
             { push_play_spec_ex(sc, anim_anim_transform_matching_shapes(as_mob(args[0]), as_mob(args[1])), arg_names, args, ac); return val_nil(); }
         if (str_eq(name, "draw_border_then_fill")) { for (uint32_t i = 0; i < ac; ++i) if (!arg_names[i]) push_play_spec_ex(sc, anim_anim_draw_border_then_fill(as_mob(args[i])), arg_names, args, ac); return val_nil(); }
+        if (str_eq(name, "draw_stroke")) { for (uint32_t i = 0; i < ac; ++i) if (!arg_names[i]) push_play_spec_ex(sc, anim_anim_draw_stroke(as_mob(args[i])), arg_names, args, ac); return val_nil(); }
+        if (str_eq(name, "draw_fill")) { for (uint32_t i = 0; i < ac; ++i) if (!arg_names[i]) push_play_spec_ex(sc, anim_anim_draw_fill(as_mob(args[i])), arg_names, args, ac); return val_nil(); }
+        if (str_eq(name, "draw_stroke_and_fill")) { for (uint32_t i = 0; i < ac; ++i) if (!arg_names[i]) push_play_spec_ex(sc, anim_anim_draw_stroke_and_fill(as_mob(args[i])), arg_names, args, ac); return val_nil(); }
+        if (str_eq(name, "fill_fade")) { for (uint32_t i = 0; i < ac; ++i) if (!arg_names[i]) push_play_spec_ex(sc, anim_anim_fill_fade(as_mob(args[i])), arg_names, args, ac); return val_nil(); }
+        if ((str_eq(name, "apply_effect") || str_eq(name, "apply_reveal")) && ac >= 2)
+        {
+            AnimReveal layers[ANIM_MAX_REVEAL_LAYERS];
+            uint32_t   n = dsl_collect_reveals(&args[0], layers, ANIM_MAX_REVEAL_LAYERS);
+            uint32_t   i, applied = 0u;
+
+            if (n == 0u)
+            {
+                sc_error(sc, line, "%s: first argument must be a reveal or compose(...) result", name);
+                return val_nil();
+            }
+            for (i = 0u; i < n; ++i)
+            {
+                if (layers[i].kind != ANIM_REVEAL_KIND_CUSTOM)
+                    continue;
+                if (!layers[i].custom)
+                {
+                    sc_error(sc, line, "%s: custom reveal layer has no registered callback", name);
+                    return val_nil();
+                }
+            }
+            for (i = 1u; i < ac; ++i)
+            {
+                if (arg_names && arg_names[i])
+                    continue;
+                push_play_spec_ex(sc, anim_anim_reveal_layers(as_mob(args[i]), layers, n),
+                                  arg_names, args, ac);
+                applied++;
+            }
+            if (applied == 0u)
+                sc_error(sc, line, "%s: expected at least one target mobject", name);
+            return val_nil();
+        }
         if (str_eq(name, "fade_in"))
         {
             if (ac >= 1 && (args[0].kind == VAL_MOB || args[0].kind == VAL_LIST))
@@ -4819,7 +5035,7 @@ static void exec_scene_bag(AnimScript *sc, const BagField *fields, uint32_t coun
                 if (v.kind == VAL_NUM)
                 {
                     int tm = (int)v.u.num;
-                    if (tm < (int)ANIM_TONEMAP_SOFT || tm > (int)ANIM_TONEMAP_NONE)
+                    if (tm < (int)ANIM_TONEMAP_SOFT || tm > (int)ANIM_TONEMAP_LITERAL)
                         sc_error(sc, fields[i].val->line, "tonemap: unknown mode %d", tm);
                     else
                         o->render.tonemap = (AnimToneMapKind)tm;
@@ -4837,6 +5053,7 @@ static void exec_scene_bag(AnimScript *sc, const BagField *fields, uint32_t coun
                     else if (str_eq(t, "uchimura"))   tm = ANIM_TONEMAP_UCHIMURA;
                     else if (str_eq(t, "aces_full"))  tm = ANIM_TONEMAP_ACES_FULL;
                     else if (str_eq(t, "none"))       tm = ANIM_TONEMAP_NONE;
+                    else if (str_eq(t, "literal"))    tm = ANIM_TONEMAP_LITERAL;
                     else
                     {
                         sc_error(sc, fields[i].val->line, "tonemap: unknown mode '%s'", t);
@@ -5089,6 +5306,10 @@ static void seed_builtins(AnimScript *sc)
 
     env_set(sc, g, "linear",              val_rate(ANIM_RATE_LINEAR), false, NULL);
     env_set(sc, g, "smooth",              val_rate(ANIM_RATE_SMOOTH), false, NULL);
+    env_set(sc, g, "smootherstep",        val_rate(ANIM_RATE_SMOOTHERSTEP), false, NULL);
+    env_set(sc, g, "sigmoid_smooth",      val_rate(ANIM_RATE_SIGMOID), false, NULL);
+    env_set(sc, g, "manim_smooth",        val_rate(ANIM_RATE_MANIM_SMOOTH), false, NULL);
+    env_set(sc, g, "ease_in_out_back",    val_rate(ANIM_RATE_EASE_IN_OUT_BACK), false, NULL);
     env_set(sc, g, "double_smooth",       val_rate(ANIM_RATE_DOUBLE_SMOOTH), false, NULL);
     env_set(sc, g, "rush_into",           val_rate(ANIM_RATE_RUSH_INTO), false, NULL);
     env_set(sc, g, "rush_from",           val_rate(ANIM_RATE_RUSH_FROM), false, NULL);
@@ -5110,6 +5331,7 @@ static void seed_builtins(AnimScript *sc)
     env_set(sc, g, "uchimura",   val_num((double)ANIM_TONEMAP_UCHIMURA), false, NULL);
     env_set(sc, g, "aces_full",  val_num((double)ANIM_TONEMAP_ACES_FULL), false, NULL);
     env_set(sc, g, "none",       val_num((double)ANIM_TONEMAP_NONE), false, NULL);
+    env_set(sc, g, "literal",    val_num((double)ANIM_TONEMAP_LITERAL), false, NULL);
 
     env_set(sc, g, "tetra",   val_num((double)ANIM_POLY_TETRAHEDRON), false, NULL);
     env_set(sc, g, "cube_poly",val_num((double)ANIM_POLY_CUBE), false, NULL);

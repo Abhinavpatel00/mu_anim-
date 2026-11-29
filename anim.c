@@ -17,6 +17,100 @@ void anim__set_error(const char *fmt, ...)
     va_end(ap);
 }
 
+/* ------------------------------------------------ reveal operator registry */
+
+typedef struct RevealOperator {
+    bool               used;
+    char               name[ANIM_TAG_LEN];
+    AnimCustomRevealFn fn;
+    void              *user;
+    uint32_t           capabilities;
+} RevealOperator;
+
+static RevealOperator g_reveal_ops[32];
+
+uint32_t anim_reveal_register_operator(const char *name, AnimCustomRevealFn fn,
+                                       void *user, uint32_t capabilities)
+{
+    uint32_t i;
+    if (!name || !name[0] || !fn)
+    {
+        anim__set_error("anim_reveal_register_operator: name and callback are required");
+        return 0u;
+    }
+    for (i = 0u; i < MU_ARRAY_COUNT(g_reveal_ops); ++i)
+    {
+        if (g_reveal_ops[i].used && strcmp(g_reveal_ops[i].name, name) == 0)
+        {
+            g_reveal_ops[i].fn           = fn;
+            g_reveal_ops[i].user         = user;
+            g_reveal_ops[i].capabilities = capabilities | ANIM_REVEAL_CAP_CPU;
+            return i + 1u;
+        }
+    }
+    for (i = 0u; i < MU_ARRAY_COUNT(g_reveal_ops); ++i)
+    {
+        if (!g_reveal_ops[i].used)
+        {
+            g_reveal_ops[i].used = true;
+            g_reveal_ops[i].fn   = fn;
+            g_reveal_ops[i].user = user;
+            g_reveal_ops[i].capabilities = capabilities | ANIM_REVEAL_CAP_CPU;
+            snprintf(g_reveal_ops[i].name, sizeof g_reveal_ops[i].name, "%s", name);
+            return i + 1u;
+        }
+    }
+    anim__set_error("anim_reveal_register_operator: registry full");
+    return 0u;
+}
+
+bool anim_reveal_unregister_operator(uint32_t id)
+{
+    if (id == 0u || id > MU_ARRAY_COUNT(g_reveal_ops) || !g_reveal_ops[id - 1u].used)
+        return false;
+    memset(&g_reveal_ops[id - 1u], 0, sizeof g_reveal_ops[id - 1u]);
+    return true;
+}
+
+AnimReveal anim_reveal_from_operator(const char *name)
+{
+    AnimReveal       r = anim_reveal_default(ANIM_REVEAL_KIND_CUSTOM);
+    const RevealOperator *op = NULL;
+    uint32_t         i;
+    if (name)
+        for (i = 0u; i < MU_ARRAY_COUNT(g_reveal_ops); ++i)
+            if (g_reveal_ops[i].used && strcmp(g_reveal_ops[i].name, name) == 0)
+            {
+                op = &g_reveal_ops[i];
+                break;
+            }
+    if (!op)
+    {
+        anim__set_error("anim_reveal_from_operator: '%s' not registered", name ? name : "(null)");
+        return r;
+    }
+    r.kind         = ANIM_REVEAL_KIND_CUSTOM;
+    r.custom       = op->fn;
+    r.user         = op->user;
+    r.capabilities = op->capabilities;
+    return r;
+}
+
+AnimReveal anim_reveal_default(AnimRevealKind kind)
+{
+    AnimReveal r;
+    memset(&r, 0, sizeof r);
+    r.kind         = kind;
+    r.channels     = ANIM_REVEAL_CHANNEL_BOTH;
+    r.start        = 0.0f;
+    r.end          = 1.0f;
+    r.softness     = 0.04f;
+    r.speed        = 1.0f;
+    r.direction    = ANIM_RIGHT;
+    r.capabilities = (kind == ANIM_REVEAL_KIND_CUSTOM) ? ANIM_REVEAL_CAP_CPU : ANIM_REVEAL_CAP_GPU;
+    return r;
+}
+
 const char *anim_last_error(void)
 {
     return g_anim_err;
@@ -47,6 +141,12 @@ static float srgb_to_lin_1(float c)
     return (c <= 0.04045f) ? (c / 12.92f) : powf((c + 0.055f) / 1.055f, 2.4f);
 }
 
+static float lin_to_srgb_1(float c)
+{
+    c = MU_CLAMP(c, 0.0f, 1.0f);
+    return (c <= 0.0031308f) ? (12.92f * c) : (1.055f * powf(c, 1.0f / 2.4f) - 0.055f);
+}
+
 AnimColor anim_rgba(float r, float g, float b, float a)
 {
     return (AnimColor){ r, g, b, a };
@@ -60,6 +160,11 @@ AnimColor anim_srgb_to_linear(float r, float g, float b, float a)
 AnimColor anim_hex(uint32_t rgb_hex)
 {
     return anim_hex_a(rgb_hex, 1.0f);
+}
+
+AnimColor anim_linear_to_srgb_color(AnimColor c)
+{
+    return (AnimColor){ lin_to_srgb_1(c.r), lin_to_srgb_1(c.g), lin_to_srgb_1(c.b), c.a };
 }
 
 AnimColor anim_hex_a(uint32_t rgb_hex, float alpha)
@@ -102,6 +207,55 @@ static AnimColor oklab_to_linear(const float lab[3], float a)
     };
 }
 
+AnimColor anim_color_lerp_space(AnimColor a, AnimColor b, float t, AnimColorSpace space)
+{
+    float u = MU_CLAMP(t, 0.0f, 1.0f);
+
+    if (space == ANIM_COLOR_SPACE_LINEAR)
+        return (AnimColor){ a.r + (b.r - a.r) * u, a.g + (b.g - a.g) * u,
+                            a.b + (b.b - a.b) * u, a.a + (b.a - a.a) * u };
+    if (space == ANIM_COLOR_SPACE_SRGB)
+    {
+        AnimColor as = anim_linear_to_srgb_color(a);
+        AnimColor bs = anim_linear_to_srgb_color(b);
+        AnimColor cs = { as.r + (bs.r - as.r) * u, as.g + (bs.g - as.g) * u,
+                         as.b + (bs.b - as.b) * u, as.a + (bs.a - as.a) * u };
+        return (AnimColor){ srgb_to_lin_1(cs.r), srgb_to_lin_1(cs.g), srgb_to_lin_1(cs.b), cs.a };
+    }
+    return anim_color_lerp_oklab(a, b, u);
+}
+
+AnimColor anim_color_alpha_over(AnimColor src, AnimColor dst, AnimCompositeSpace space)
+{
+    float sa = MU_CLAMP(src.a, 0.0f, 1.0f);
+    float da = MU_CLAMP(dst.a, 0.0f, 1.0f);
+    float oa = sa + da * (1.0f - sa);
+
+    if (oa <= 1e-8f)
+        return anim_rgba(0.0f, 0.0f, 0.0f, 0.0f);
+    if (space == ANIM_COMPOSITE_SRGB)
+    {
+        AnimColor ss = anim_linear_to_srgb_color(src);
+        AnimColor ds = anim_linear_to_srgb_color(dst);
+        AnimColor cs = { (ss.r * sa + ds.r * da * (1.0f - sa)) / oa,
+                         (ss.g * sa + ds.g * da * (1.0f - sa)) / oa,
+                         (ss.b * sa + ds.b * da * (1.0f - sa)) / oa,
+                         oa };
+        return (AnimColor){ srgb_to_lin_1(cs.r), srgb_to_lin_1(cs.g), srgb_to_lin_1(cs.b), cs.a };
+    }
+    return (AnimColor){
+        (src.r * sa + dst.r * da * (1.0f - sa)) / oa,
+        (src.g * sa + dst.g * da * (1.0f - sa)) / oa,
+        (src.b * sa + dst.b * da * (1.0f - sa)) / oa,
+        oa
+    };
+}
+
+float anim_color_luminance(AnimColor c)
+{
+    return 0.2126f * c.r + 0.7152f * c.g + 0.0722f * c.b;
+}
+
 AnimColor anim_color_lerp_oklab(AnimColor a, AnimColor b, float t)
 {
     float u = MU_CLAMP(t, 0.0f, 1.0f);
@@ -122,10 +276,40 @@ AnimColor anim_color_lerp_oklab(AnimColor a, AnimColor b, float t)
     return oklab_to_linear(lc, a.a + (b.a - a.a) * u);
 }
 
+/* smootherstep: 6t^5 - 15t^4 + 10t^3 = t^3 (10 - 15t + 6t^2). */
 static float rate_smooth(float t)
 {
     float u = MU_CLAMP(t, 0.0f, 1.0f);
     return u * u * u * (10.0f + u * (-15.0f + 6.0f * u));
+}
+
+/* Manim-compatible `smooth`: normalized logistic with inflection=10. */
+static float rate_sigmoid_smooth(float t)
+{
+    const float k = 10.0f;
+    float       u = MU_CLAMP(t, 0.0f, 1.0f);
+    float       e = 1.0f / (1.0f + expf(0.5f * k)); /* sigmoid(-k/2) */
+    float       s = 1.0f / (1.0f + expf(-k * (u - 0.5f)));
+
+    return MU_CLAMP((s - e) / (1.0f - 2.0f * e), 0.0f, 1.0f);
+}
+
+/* Standard ease-in-out-back; overshoot below 0 / above 1 is intentional. */
+static float rate_ease_in_out_back(float t)
+{
+    const float c1 = 1.70158f;
+    const float c2 = c1 * 1.525f;
+    float       u  = MU_CLAMP(t, 0.0f, 1.0f);
+
+    if (u < 0.5f)
+    {
+        float v = 2.0f * u;
+        return 0.5f * v * v * ((c2 + 1.0f) * v - c2);
+    }
+    {
+        float v = 2.0f * u - 2.0f;
+        return 0.5f * (v * v * ((c2 + 1.0f) * v + c2) + 2.0f);
+    }
 }
 
 float anim_rate_eval(AnimRateKind kind, float t)
@@ -137,7 +321,12 @@ float anim_rate_eval(AnimRateKind kind, float t)
     case ANIM_RATE_LINEAR:
         return u;
     case ANIM_RATE_SMOOTH:
+    case ANIM_RATE_SMOOTHERSTEP:
         return rate_smooth(u);
+    case ANIM_RATE_SIGMOID:
+        return rate_sigmoid_smooth(u);
+    case ANIM_RATE_EASE_IN_OUT_BACK:
+        return rate_ease_in_out_back(u);
     case ANIM_RATE_DOUBLE_SMOOTH:
         return (u < 0.5f) ? 0.5f * rate_smooth(2.0f * u) : 0.5f * (1.0f + rate_smooth(2.0f * u - 1.0f));
     case ANIM_RATE_RUSH_INTO:
@@ -165,6 +354,13 @@ float anim_rate_eval(AnimRateKind kind, float t)
     default:
         return rate_smooth(u);
     }
+}
+
+float anim_rate_eval_profile(AnimEaseProfile profile, AnimRateKind kind, float t)
+{
+    if (profile == ANIM_EASE_PROFILE_MANIM && kind == ANIM_RATE_SMOOTH)
+        return anim_rate_eval(ANIM_RATE_SIGMOID, t);
+    return anim_rate_eval(kind, t);
 }
 
 float anim_rate_eval_spring(float t, float damping, float freq)
@@ -296,6 +492,7 @@ AnimScene *anim_scene_create(void)
     s->camera = anim_camera_default();
     s->bg_top = ANIM_BG_3B1B;
     s->bg_bot = anim_hex(0x090B12);
+    s->color_interp_space = ANIM_COLOR_SPACE_OKLAB;
     snprintf(s->cache_dir, sizeof s->cache_dir, ".cache/mu_anim");
     s->zoom_inset_enable  = false;
     s->zoom_inset_cam     = anim_camera_default();
@@ -307,6 +504,8 @@ AnimScene *anim_scene_create(void)
     s->ambient_color      = anim_rgba(0.18f, 0.22f, 0.30f, 1.0f);
     s->ambient_intensity  = 1.0f;
     s->sim_time           = 0.0f;
+    s->sim_accum          = 0.0f;
+    s->sim_step           = 1.0f / 60.0f;
     return s;
 }
 
@@ -376,9 +575,11 @@ void anim_scene_clear(AnimScene *s)
     memset(s->lights, 0, sizeof s->lights);
     s->ambient_color        = anim_rgba(0.18f, 0.22f, 0.30f, 1.0f);
     s->ambient_intensity    = 1.0f;
+    s->color_interp_space   = ANIM_COLOR_SPACE_OKLAB;
     memset(&s->fog, 0, sizeof s->fog);
     s->has_saved_camera     = false;
     s->sim_time             = 0.0f;
+    s->sim_accum            = 0.0f;
 }
 
 void anim_scene_set_camera(AnimScene *s, AnimCamera cam) { s->camera = cam; }
@@ -477,6 +678,21 @@ void anim_scene_set_cache_dir(AnimScene *s, const char *dir_path)
 {
     if (dir_path && dir_path[0])
         snprintf(s->cache_dir, sizeof s->cache_dir, "%s", dir_path);
+}
+
+void anim_scene_set_color_interp_space(AnimScene *s, AnimColorSpace space)
+{
+    if (!s)
+        return;
+    if (space != ANIM_COLOR_SPACE_SRGB && space != ANIM_COLOR_SPACE_LINEAR &&
+        space != ANIM_COLOR_SPACE_OKLAB)
+        space = ANIM_COLOR_SPACE_OKLAB;
+    s->color_interp_space = space;
+}
+
+AnimColorSpace anim_scene_color_interp_space(const AnimScene *s)
+{
+    return s ? s->color_interp_space : ANIM_COLOR_SPACE_OKLAB;
 }
 
 void anim_scene_clear_lights(AnimScene *s)
@@ -1110,6 +1326,51 @@ static float cubic_inv_arc_len(const float table[17], float target_s)
     return 1.0f;
 }
 
+/* Curvature-weighted arc table: the pen's speed is v(s) = v0 / (1 + lambda*|k(s)|),
+ * so the *time* needed for a segment grows with curvature.  The table stores
+ * the integral of (1 + lambda*|k|) ds, which is what the reveal progress
+ * divides; inverting it slows the pen through bends without moving geometry. */
+static float cubic_curv_len_table(AnimCubic c, float lambda, float table[17])
+{
+    float acc = 0.0f;
+    int   k;
+
+    if (lambda <= 1e-4f)
+        return cubic_arc_len_table(c, table);
+    if (table)
+        table[0] = 0.0f;
+    for (k = 0; k < 16; ++k)
+    {
+        float    t0 = (float)k / 16.0f;
+        float    t1 = (float)(k + 1) / 16.0f;
+        float    tm = 0.5f * (t0 + t1);
+        AnimVec3 d0, dm, d1;
+        float    s0, sm, s1, seg;
+        float    u  = 1.0f - tm;
+        AnimVec3 a  = ANIM_V3(3.0f * u * u * (c.p1.x - c.p0.x) + 6.0f * u * tm * (c.p2.x - c.p1.x) + 3.0f * tm * tm * (c.p3.x - c.p2.x),
+                              3.0f * u * u * (c.p1.y - c.p0.y) + 6.0f * u * tm * (c.p2.y - c.p1.y) + 3.0f * tm * tm * (c.p3.y - c.p2.y),
+                              0.0f);
+        AnimVec3 b  = ANIM_V3(6.0f * u * (c.p2.x - 2.0f * c.p1.x + c.p0.x) + 6.0f * tm * (c.p3.x - 2.0f * c.p2.x + c.p1.x),
+                              6.0f * u * (c.p2.y - 2.0f * c.p1.y + c.p0.y) + 6.0f * tm * (c.p3.y - 2.0f * c.p2.y + c.p1.y),
+                              0.0f);
+        float    den = a.x * a.x + a.y * a.y;
+        float    kap = (den > 1e-9f) ? fabsf(a.x * b.y - a.y * b.x) / (den * sqrtf(den)) : 0.0f;
+        float    w   = 1.0f / (1.0f + lambda * kap);
+
+        anim__cubic_tangent(c, t0, &d0);
+        anim__cubic_tangent(c, tm, &dm);
+        anim__cubic_tangent(c, t1, &d1);
+        s0  = sqrtf(d0.x*d0.x + d0.y*d0.y + d0.z*d0.z);
+        sm  = sqrtf(dm.x*dm.x + dm.y*dm.y + dm.z*dm.z);
+        s1  = sqrtf(d1.x*d1.x + d1.y*d1.y + d1.z*d1.z);
+        seg = ((s0 + 4.0f * sm + s1) / 6.0f) * (1.0f / 16.0f) * w;
+        acc += seg;
+        if (table)
+            table[k + 1] = acc;
+    }
+    return acc;
+}
+
 static float cubic_approx_len(AnimCubic c)
 {
     return cubic_arc_len_table(c, NULL);
@@ -1213,8 +1474,43 @@ AnimVec3 anim_vmob_tangent_at(const AnimScene *s, AnimId id, float t)
     return v3_norm(tan);
 }
 
+/* Pivot used to close a partially revealed contour: the mean of the contour's
+ * cubic endpoints, i.e. its centroid in the local plane.  The fill of a partial
+ * contour is then the wedge between the pivot and the drawn boundary, which is
+ * a valid, monotone interior - never a chord cut across the shape. */
+static AnimVec3 subpath_pivot(const AnimScene *s, SubpathMeta sm)
+{
+    AnimVec3 sum = ANIM_ORIGIN;
+    uint32_t ci;
+
+    if (sm.cubic_count == 0u)
+        return sum;
+    for (ci = 0u; ci < sm.cubic_count; ++ci)
+    {
+        AnimCubic c = s->cubics[sm.cubic_offset + ci];
+        sum.x += c.p0.x;
+        sum.y += c.p0.y;
+        sum.z += c.p0.z;
+    }
+    sum.x /= (float)sm.cubic_count;
+    sum.y /= (float)sm.cubic_count;
+    sum.z /= (float)sm.cubic_count;
+    return sum;
+}
+
+static AnimCubic line_cubic(AnimVec3 a, AnimVec3 b)
+{
+    AnimCubic c;
+    c.p0 = a;
+    c.p1 = ANIM_V3(a.x + (b.x - a.x) / 3.0f, a.y + (b.y - a.y) / 3.0f, a.z + (b.z - a.z) / 3.0f);
+    c.p2 = ANIM_V3(a.x + (b.x - a.x) * 2.0f / 3.0f, a.y + (b.y - a.y) * 2.0f / 3.0f,
+                   a.z + (b.z - a.z) * 2.0f / 3.0f);
+    c.p3 = b;
+    return c;
+}
+
 void anim__vmob_trim_range(const AnimScene *s, uint32_t mob_idx, float t0, float t1,
-                           AnimCubic *out_cubics, uint32_t *out_cubic_count,
+                           float curvature, AnimCubic *out_cubics, uint32_t *out_cubic_count,
                            SubpathMeta *out_subs, uint32_t *out_sub_count,
                            uint32_t max_cubics, uint32_t max_subs)
 {
@@ -1246,16 +1542,19 @@ void anim__vmob_trim_range(const AnimScene *s, uint32_t mob_idx, float t0, float
     {
         SubpathMeta sm        = s->subpaths[h->subpath_offset + si];
         uint32_t    sub_start = *out_cubic_count;
+        float       sub_lo    = acc;
+        float       sub_hi    = acc;
 
         for (ci = 0u; ci < sm.cubic_count; ++ci)
         {
             AnimCubic c    = s->cubics[sm.cubic_offset + ci];
             float     tab[17];
-            float     clen = MU_MAX(cubic_arc_len_table(c, tab), 1e-5f);
+            float     clen = MU_MAX(cubic_curv_len_table(c, curvature, tab), 1e-5f);
             float     s_a  = acc;
             float     s_b  = acc + clen;
 
             acc = s_b;
+            sub_hi = s_b;
             if (s_b <= len0 || s_a >= len1)
                 continue;
             if (*out_cubic_count >= max_cubics)
@@ -1270,11 +1569,177 @@ void anim__vmob_trim_range(const AnimScene *s, uint32_t mob_idx, float t0, float
         }
         if (*out_cubic_count > sub_start && *out_sub_count < max_subs)
         {
+            /* Fill rule for a revealed path, made explicit:
+             *  - a source-closed contour that is only partly drawn is closed
+             *    through its pivot, so the fill is the wedge from the centre
+             *    out to the drawn boundary (never a chord across the shape);
+             *  - a fully drawn closed contour keeps its true interior;
+             *  - an open contour gets no fill until it is complete, where the
+             *    chord is the documented closure. */
+            bool  whole  = (len0 <= sub_lo + 1e-4f && len1 >= sub_hi - 1e-4f);
+            bool  closed = sm.closed || (t0 <= 1e-4f && t1 >= 1.0f - 1e-4f);
+            uint32_t count = *out_cubic_count - sub_start;
+            /* Only a single-contour shape may fill while partially drawn: a
+               wedge from an outer contour would cover the holes of a compound
+               path, so those contours stay unfilled until they complete. */
+            bool  allow_wedge = (h->subpath_count == 1u);
+
+            if (!whole && !allow_wedge)
+                closed = false;
+            if (sm.closed && !whole && allow_wedge && count + 2u <= max_cubics - sub_start)
+            {
+                AnimVec3  pivot = subpath_pivot(s, sm);
+                AnimCubic head  = line_cubic(pivot, out_cubics[sub_start].p0);
+                AnimCubic tail  = line_cubic(out_cubics[*out_cubic_count - 1u].p3, pivot);
+                memmove(&out_cubics[sub_start + 1u], &out_cubics[sub_start],
+                        (size_t)count * sizeof *out_cubics);
+                out_cubics[sub_start] = head;
+                out_cubics[*out_cubic_count + 1u] = tail;
+                *out_cubic_count += 2u;
+                count += 2u;
+                closed = true;
+            }
             out_subs[(*out_sub_count)++] = (SubpathMeta){
                 .cubic_offset = sub_start,
-                .cubic_count  = *out_cubic_count - sub_start,
-                .closed       = sm.closed && (t0 <= 1e-4f && t1 >= 1.0f - 1e-4f),
+                .cubic_count  = count,
+                .closed       = closed,
             };
+        }
+    }
+}
+
+/* Whether a partially revealed contour still bounds its true interior.  Only
+ * a single closed contour qualifies; compound paths and open curves close with
+ * a chord that is not part of the geometry, so they must wait for completion. */
+static bool mob_partial_fill_safe(const AnimScene *s, uint32_t idx, bool sequential)
+{
+    const VMobHot *h;
+    uint32_t       si;
+
+    (void)sequential;
+    if (idx >= s->mob_used)
+        return true;
+    h = &s->hot[idx];
+    if (h->subpath_count == 0u)
+        return true;
+    for (si = 0u; si < h->subpath_count; ++si)
+        if (!s->subpaths[h->subpath_offset + si].closed)
+            return false;
+    return true;
+}
+
+/* Clip a single subpath to its own [u0,u1] arc-length window.  Returns the
+ * number of cubics written and whether the result is still closed.
+ * `allow_wedge` is true only for single-contour shapes: a compound path cannot
+ * be partially filled without inventing geometry (the wedge of an outer contour
+ * would cover its holes), so compound contours only fill once complete. */
+static uint32_t trim_one_subpath(const AnimScene *s, SubpathMeta sm, float u0, float u1,
+                                 float curvature, uint32_t max_cubics, bool allow_wedge,
+                                 AnimCubic *out_cubics, bool *out_closed)
+{
+    float    total = 0.0f, acc = 0.0f;
+    uint32_t ci, n = 0u;
+
+    if (out_closed)
+        *out_closed = false;
+    if (u1 <= u0 || sm.cubic_count == 0u)
+        return 0u;
+    for (ci = 0u; ci < sm.cubic_count; ++ci)
+        total += MU_MAX(cubic_curv_len_table(s->cubics[sm.cubic_offset + ci], curvature, NULL), 1e-5f);
+    if (total <= 1e-6f)
+        return 0u;
+
+    {
+        float len0 = u0 * total;
+        float len1 = u1 * total;
+
+        for (ci = 0u; ci < sm.cubic_count && n < max_cubics; ++ci)
+        {
+            AnimCubic c    = s->cubics[sm.cubic_offset + ci];
+            float     tab[17];
+            float     clen = MU_MAX(cubic_curv_len_table(c, curvature, tab), 1e-5f);
+            float     s_a  = acc, s_b = acc + clen;
+            float     cu0, cu1;
+            AnimCubic sub_c;
+
+            acc = s_b;
+            if (s_b <= len0 || s_a >= len1)
+                continue;
+            cu0 = (len0 > s_a) ? cubic_inv_arc_len(tab, len0 - s_a) : 0.0f;
+            cu1 = (len1 < s_b) ? cubic_inv_arc_len(tab, len1 - s_a) : 1.0f;
+            anim__cubic_subcurve(c, cu0, cu1, &sub_c);
+            out_cubics[n++] = sub_c;
+        }
+    }
+    bool whole = (u0 <= 1e-4f && u1 >= 1.0f - 1e-4f);
+
+    if (!whole && !allow_wedge)
+    {
+        /* Compound/hole geometry: no partial fill, no invented region. */
+        if (out_closed)
+            *out_closed = false;
+        return n;
+    }
+    if (n > 0u && sm.closed && !whole && n + 2u <= max_cubics)
+    {
+        /* Partial closed contour: close it through the pivot so the fill is the
+           wedge from the centre out to the drawn boundary. */
+        AnimVec3   pivot = subpath_pivot(s, sm);
+        AnimCubic  head  = line_cubic(pivot, out_cubics[0].p0);
+        AnimCubic  tail  = line_cubic(out_cubics[n - 1u].p3, pivot);
+        memmove(&out_cubics[1], &out_cubics[0], (size_t)n * sizeof *out_cubics);
+        out_cubics[0]       = head;
+        out_cubics[n + 1u]  = tail;
+        n += 2u;
+        if (out_closed)
+            *out_closed = true;
+        return n;
+    }
+    if (out_closed)
+        *out_closed = sm.closed || whole;
+    return n;
+}
+
+void anim__vmob_trim_contours(const AnimScene *s, uint32_t mob_idx, float t0, float t1,
+                              float curvature, AnimCubic *out_cubics, uint32_t *out_cubic_count,
+                              SubpathMeta *out_subs, uint32_t *out_sub_count,
+                              uint32_t max_cubics, uint32_t max_subs)
+{
+    const VMobHot *h;
+    uint32_t       si;
+
+    *out_cubic_count = 0u;
+    *out_sub_count   = 0u;
+    if (mob_idx >= s->mob_used)
+        return;
+    h = &s->hot[mob_idx];
+    t0 = MU_CLAMP(t0, 0.0f, 1.0f);
+    t1 = MU_CLAMP(t1, 0.0f, 1.0f);
+    if (t1 <= t0 || h->subpath_count == 0u)
+        return;
+
+    for (si = 0u; si < h->subpath_count; ++si)
+    {
+        SubpathMeta sm   = s->subpaths[h->subpath_offset + si];
+        float       a    = (float)si / (float)h->subpath_count;
+        float       b    = (float)(si + 1u) / (float)h->subpath_count;
+        float       ua   = MU_CLAMP((t0 - a) / (b - a), 0.0f, 1.0f);
+        float       ub   = MU_CLAMP((t1 - a) / (b - a), 0.0f, 1.0f);
+        uint32_t    start_c = *out_cubic_count;
+        bool        closed  = false;
+        uint32_t    n;
+
+        if (ub <= ua)
+            continue;
+        n = trim_one_subpath(s, sm, ua, ub, curvature, max_cubics - start_c,
+                             h->subpath_count == 1u, out_cubics + start_c, &closed);
+        *out_cubic_count += n;
+        if (n > 0u && *out_sub_count < max_subs)
+        {
+            out_subs[*out_sub_count].cubic_offset = start_c;
+            out_subs[*out_sub_count].cubic_count  = n;
+            out_subs[*out_sub_count].closed       = closed;
+            (*out_sub_count)++;
         }
     }
 }
@@ -1798,6 +2263,17 @@ void anim_set_billboard(AnimScene *s, AnimId id, bool billboard, bool recursive)
         anim_set_billboard(s, (AnimId){ child, s->hot[child].gen }, billboard, true);
         child = s->hot[child].next_sibling;
     }
+}
+
+bool anim_get_cap_join(const AnimScene *s, AnimId id, AnimCapStyle *out_cap, AnimJoinStyle *out_join)
+{
+    if (!anim__hot_const(s, id))
+        return false;
+    if (out_cap)
+        *out_cap = s->cold[id.index].cap;
+    if (out_join)
+        *out_join = s->cold[id.index].join;
+    return true;
 }
 
 void anim_set_cap_join(AnimScene *s, AnimId id, AnimCapStyle cap, AnimJoinStyle join, bool recursive)
@@ -3894,6 +4370,15 @@ void anim_add_updater(AnimScene *s, AnimId target, AnimUpdaterFn fn, void *user,
                       const AnimId *dep_mobs, uint32_t dep_mob_count,
                       const AnimTrackerId *dep_trackers, uint32_t dep_tracker_count)
 {
+    anim_add_updater_ex(s, target, fn, user, dep_mobs, dep_mob_count,
+                        dep_trackers, dep_tracker_count, ANIM_UPDATER_TIME_DERIVED);
+}
+
+void anim_add_updater_ex(AnimScene *s, AnimId target, AnimUpdaterFn fn, void *user,
+                         const AnimId *dep_mobs, uint32_t dep_mob_count,
+                         const AnimTrackerId *dep_trackers, uint32_t dep_tracker_count,
+                         AnimUpdaterMode mode)
+{
     UpdaterEntry *u;
     uint32_t      i;
 
@@ -3910,6 +4395,7 @@ void anim_add_updater(AnimScene *s, AnimId target, AnimUpdaterFn fn, void *user,
     u                    = &s->updaters[s->updater_count++];
     memset(u, 0, sizeof *u);
     u->active            = true;
+    u->mode              = (mode == ANIM_UPDATER_SIMULATION) ? 1u : 0u;
     u->target_idx        = target.index;
     u->fn                = fn;
     u->user              = user;
@@ -3934,24 +4420,60 @@ void anim_clear_updaters(AnimScene *s, AnimId target)
     s->updater_dirty = true;
 }
 
-void anim_eval_updaters(AnimScene *s, float dt)
+void anim_scene_set_fixed_step(AnimScene *s, float step_sec)
 {
-    uint32_t i;
-
     if (!s)
         return;
-    s->sim_time += dt;
-    if (s->updater_dirty)
-        rebuild_updater_topo(s);
+    s->sim_step = (step_sec > 1e-4f) ? MU_CLAMP(step_sec, 1e-4f, 10.0f) : (1.0f / 60.0f);
+}
+
+float anim_scene_fixed_step(const AnimScene *s)
+{
+    return s ? s->sim_step : (1.0f / 60.0f);
+}
+
+static void run_updaters_mode(AnimScene *s, float dt, bool simulation)
+{
+    uint32_t i;
     for (i = 0u; i < s->updater_sorted_count; ++i)
     {
         const UpdaterEntry *u = &s->updaters[s->updater_order[i]];
         if (!u->active || !u->fn)
             continue;
+        if ((u->mode == 1u) != simulation)
+            continue;
         if (!s->hot[u->target_idx].alive)
             continue;
         u->fn(s, (AnimId){ u->target_idx, s->hot[u->target_idx].gen }, dt, u->user);
     }
+}
+
+void anim_eval_updaters(AnimScene *s, float dt)
+{
+    if (!s)
+        return;
+    if (dt < 0.0f)
+        dt = 0.0f;
+    s->sim_time += dt;
+    if (s->updater_dirty)
+        rebuild_updater_topo(s);
+
+    /* Simulation updaters advance on a fixed, request-order-independent
+       schedule.  Time-derived updaters run once with the requested dt and can
+       read anim_scene_time() for absolute-time evaluation. */
+    s->sim_accum += dt;
+    if (s->sim_accum >= s->sim_step)
+    {
+        uint32_t guard = 0u;
+        while (s->sim_accum + 1e-5f >= s->sim_step && guard++ < 4096u)
+        {
+            run_updaters_mode(s, s->sim_step, true);
+            s->sim_accum -= s->sim_step;
+        }
+        if (s->sim_accum < 0.0f)
+            s->sim_accum = 0.0f;
+    }
+    run_updaters_mode(s, dt, false);
 }
 
 void anim_scene_step_updaters(AnimScene *s, float total_dt, float max_substep)
@@ -4000,6 +4522,84 @@ static AnimVec3 subpath_centroid(const AnimCubic *cubics, uint32_t count)
         sum.z += cubics[i].p0.z;
     }
     return ANIM_V3(sum.x / (float)count, sum.y / (float)count, sum.z / (float)count);
+}
+
+static AnimVec3 subpath_centroid_in_frame(const AnimScene *snap, const VMobHot *h, uint32_t sub_idx,
+                                          const float frame[16])
+{
+    SubpathMeta sm = snap->subpaths[h->subpath_offset + sub_idx];
+    AnimVec3    c  = subpath_centroid(&snap->cubics[sm.cubic_offset], sm.cubic_count);
+    float       p[3];
+
+    mu_mat4_transform_point(p, frame, (float[3]){ c.x, c.y, c.z });
+    return ANIM_V3(p[0], p[1], p[2]);
+}
+
+static float subpath_signed_area(const AnimCubic *cubics, uint32_t count)
+{
+    /* Shoelace over four samples per cubic.  Endpoints alone are enough for
+       most shapes but sample points make shallow arcs and S-curves robust. */
+    float    area = 0.0f;
+    uint32_t i;
+    AnimVec3 first = ANIM_ORIGIN;
+    AnimVec3 prev  = ANIM_ORIGIN;
+
+    if (count == 0u)
+        return 0.0f;
+    for (i = 0u; i < count; ++i)
+    {
+        uint32_t k;
+        for (k = 0u; k < 4u; ++k)
+        {
+            float    t = (float)k / 3.0f;
+            AnimVec3 p;
+            anim__cubic_eval(cubics[i], t, &p);
+            if (i == 0u && k == 0u)
+                first = p;
+            else
+                area += prev.x * p.y - p.x * prev.y;
+            prev = p;
+        }
+    }
+    area += prev.x * first.y - first.x * prev.y;
+    return 0.5f * area;
+}
+
+static void reverse_subpath_cubics(AnimCubic *arr, uint32_t count)
+{
+    uint32_t i;
+    for (i = 0u; i < count / 2u; ++i)
+    {
+        AnimCubic a = arr[i];
+        AnimCubic b = arr[count - 1u - i];
+        AnimCubic ar = { b.p3, b.p2, b.p1, b.p0 };
+        AnimCubic br = { a.p3, a.p2, a.p1, a.p0 };
+        arr[i]              = ar;
+        arr[count - 1u - i] = br;
+    }
+    if (count & 1u)
+    {
+        AnimCubic a  = arr[count / 2u];
+        arr[count / 2u] = (AnimCubic){ a.p3, a.p2, a.p1, a.p0 };
+    }
+}
+
+static float v3_dist_sq(AnimVec3 a, AnimVec3 b)
+{
+    float dx = a.x - b.x;
+    float dy = a.y - b.y;
+    float dz = a.z - b.z;
+    return dx * dx + dy * dy + dz * dz;
+}
+
+static bool mat4_near_identity(const float m[16])
+{
+    static const float id[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+    uint32_t i;
+    for (i = 0u; i < 16u; ++i)
+        if (fabsf(m[i] - id[i]) > 1e-6f)
+            return false;
+    return true;
 }
 
 static void resample_subpath_cubics(AnimCubic *arr, uint32_t cur_n, uint32_t target_n)
@@ -4085,8 +4685,17 @@ void anim__morph_vmob(AnimScene *s, AnimId dst_id, const AnimScene *snap_a, Anim
     AnimCubic     *ca_buf = stack_a, *cb_buf = stack_b;
     uint32_t       buf_cap = 512u;
 
-    float          inv_parent[16];
-    bool           has_parent = false;
+    /*
+     * Common interpolation frame: the destination's parent-local space (or
+     * world space for a root).  Both sources are transformed into this one
+     * frame before matching.  When a source already lives in that frame the
+     * transform is skipped, so ordinary local-space morphs never bake world
+     * geometry; only genuinely different TRS/parent spaces pay for it.
+     */
+    float          inv_dst[16];
+    float          to_frame_a[16];
+    float          to_frame_b[16];
+    bool           a_in_frame, b_in_frame;
 
     if (!ha || !hb || !hd)
         return;
@@ -4096,18 +4705,25 @@ void anim__morph_vmob(AnimScene *s, AnimId dst_id, const AnimScene *snap_a, Anim
     anim__sync_world_mats(s);
     if (hd->parent != 0u && hd->parent < s->mob_cap && s->hot[hd->parent].alive)
     {
-        mu_mat4_inverse(s->hot[hd->parent].world_mat, inv_parent);
-        has_parent = true;
+        mu_mat4_inverse(s->hot[hd->parent].world_mat, inv_dst);
     }
+    else
+    {
+        mu_mat4_identity(inv_dst);
+    }
+    mu_mat4_mul(inv_dst, ha->world_mat, to_frame_a);
+    mu_mat4_mul(inv_dst, hb->world_mat, to_frame_b);
+    a_in_frame = mat4_near_identity(to_frame_a);
+    b_in_frame = mat4_near_identity(to_frame_b);
 
-    /* Reset local TRS to identity; if hd has a parent, transform morphed world cubics into parent's local space. */
+    /* Reset local TRS to identity; geometry is stored in the common frame. */
     hd->pos   = ANIM_ORIGIN;
     hd->scale = ANIM_V3(1.0f, 1.0f, 1.0f);
     mu_quat_identity(hd->rot_quat);
     hd->mat_dirty = true;
 
-    hd->fill_color     = anim_color_lerp_oklab(ha->fill_color, hb->fill_color, alpha);
-    hd->stroke_color   = anim_color_lerp_oklab(ha->stroke_color, hb->stroke_color, alpha);
+    hd->fill_color     = anim_color_lerp_space(ha->fill_color, hb->fill_color, alpha, s->color_interp_space);
+    hd->stroke_color   = anim_color_lerp_space(ha->stroke_color, hb->stroke_color, alpha, s->color_interp_space);
     hd->stroke_width   = ha->stroke_width + (hb->stroke_width - ha->stroke_width) * alpha;
     hd->opacity        = ha->opacity + (hb->opacity - ha->opacity) * alpha;
     hd->glow           = ha->glow + (hb->glow - ha->glow) * alpha;
@@ -4139,8 +4755,8 @@ void anim__morph_vmob(AnimScene *s, AnimId dst_id, const AnimScene *snap_a, Anim
         anim__ensure_surf_vert_cap(s, vcnt);
         anim__ensure_surf_idx_cap(s, icnt);
         hd = &s->hot[dst_id.index];
-        mu_mat4_inverse(ha->world_mat, inv_a);
-        mu_mat4_inverse(hb->world_mat, inv_b);
+        mu_mat4_inverse(to_frame_a, inv_a);
+        mu_mat4_inverse(to_frame_b, inv_b);
 
         if (!exact)
         {
@@ -4213,8 +4829,8 @@ void anim__morph_vmob(AnimScene *s, AnimId dst_id, const AnimScene *snap_a, Anim
 
             va = &snap_a->surf_verts[ha->surf_vert_offset + ia];
             vb = &snap_b->surf_verts[hb->surf_vert_offset + ib];
-            mu_mat4_transform_point(pa_w, ha->world_mat, (float[3]){ va->pos.x, va->pos.y, va->pos.z });
-            mu_mat4_transform_point(pb_w, hb->world_mat, (float[3]){ vb->pos.x, vb->pos.y, vb->pos.z });
+            mu_mat4_transform_point(pa_w, to_frame_a, (float[3]){ va->pos.x, va->pos.y, va->pos.z });
+            mu_mat4_transform_point(pb_w, to_frame_b, (float[3]){ vb->pos.x, vb->pos.y, vb->pos.z });
             na_w[0] = inv_a[0] * va->norm.x + inv_a[1] * va->norm.y + inv_a[2]  * va->norm.z;
             na_w[1] = inv_a[4] * va->norm.x + inv_a[5] * va->norm.y + inv_a[6]  * va->norm.z;
             na_w[2] = inv_a[8] * va->norm.x + inv_a[9] * va->norm.y + inv_a[10] * va->norm.z;
@@ -4225,17 +4841,11 @@ void anim__morph_vmob(AnimScene *s, AnimId dst_id, const AnimScene *snap_a, Anim
             pw = v3_lerp(ANIM_V3(pa_w[0], pa_w[1], pa_w[2]), ANIM_V3(pb_w[0], pb_w[1], pb_w[2]), alpha);
             nw = v3_norm(v3_lerp(v3_norm(ANIM_V3(na_w[0], na_w[1], na_w[2])),
                                  v3_norm(ANIM_V3(nb_w[0], nb_w[1], nb_w[2])), alpha));
-            if (has_parent)
-            {
-                float pl[3];
-                mu_mat4_transform_point(pl, inv_parent, (float[3]){ pw.x, pw.y, pw.z });
-                pw = ANIM_V3(pl[0], pl[1], pl[2]);
-            }
             mv.pos   = pw;
             mv.norm  = nw;
             mv.u     = va->u + (vb->u - va->u) * alpha;
             mv.v     = va->v + (vb->v - va->v) * alpha;
-            mv.color = anim_color_lerp_oklab(va->color, vb->color, alpha);
+            mv.color = anim_color_lerp_space(va->color, vb->color, alpha, s->color_interp_space);
             s->surf_verts[vo + vi] = mv;
         }
         {
@@ -4273,98 +4883,200 @@ void anim__morph_vmob(AnimScene *s, AnimId dst_id, const AnimScene *snap_a, Anim
         return;
     }
 
-    new_sub_off = s->subpath_count;
-    anim__ensure_subpath_cap(s, sp_max);
-    hd = &s->hot[dst_id.index];
-    hd->subpath_offset = new_sub_off;
-    hd->subpath_count  = sp_max;
-    s->subpath_count  += sp_max;
-
-    for (si = 0u; si < sp_max; ++si)
+    /* Build a correspondence table.  Equal counts keep authored index order
+       (glyph/subpath N morphs to subpath N).  Unequal counts use a greedy
+       centroid match so a missing subpath collapses to / expands from the
+       nearest surviving centroid instead of being paired by raw index. */
     {
-        uint32_t na = 0u, nb = 0u, nm, i;
-        bool     closed_a = false, closed_b = false;
-        uint32_t c_off;
+        int32_t *pair_a = (int32_t *)malloc((size_t)sp_max * sizeof *pair_a);
+        int32_t *pair_b = (int32_t *)malloc((size_t)sp_max * sizeof *pair_b);
 
-        if (si < sp_a)
-            na = snap_a->subpaths[ha->subpath_offset + si].cubic_count;
-        if (si < sp_b)
-            nb = snap_b->subpaths[hb->subpath_offset + si].cubic_count;
-        nm = MU_MAX(na, nb);
-        if (nm > buf_cap)
+        MU_ASSERT(pair_a != NULL && pair_b != NULL);
+        if (sp_a == sp_b)
         {
-            if (ca_buf != stack_a) free(ca_buf);
-            if (cb_buf != stack_b) free(cb_buf);
-            buf_cap = nm;
-            ca_buf = (AnimCubic *)malloc((size_t)buf_cap * sizeof *ca_buf);
-            cb_buf = (AnimCubic *)malloc((size_t)buf_cap * sizeof *cb_buf);
-            MU_ASSERT(ca_buf && cb_buf);
-        }
-
-        if (si < sp_a)
-        {
-            SubpathMeta sma = snap_a->subpaths[ha->subpath_offset + si];
-            closed_a = sma.closed;
-            for (i = 0u; i < na; ++i)
-                bake_cubic_to_world(ha->world_mat, snap_a->cubics[sma.cubic_offset + i], &ca_buf[i]);
-        }
-        if (si < sp_b)
-        {
-            SubpathMeta smb = snap_b->subpaths[hb->subpath_offset + si];
-            closed_b = smb.closed;
-            for (i = 0u; i < nb; ++i)
-                bake_cubic_to_world(hb->world_mat, snap_b->cubics[smb.cubic_offset + i], &cb_buf[i]);
-        }
-        if (na == 0u && nb == 0u)
-        {
-            s->subpaths[new_sub_off + si] = (SubpathMeta){ 0u, 0u, false };
-            continue;
-        }
-        if (na == 0u)
-        {
-            AnimVec3 cen = subpath_centroid(cb_buf, nb);
-            na = 1u;
-            ca_buf[0] = (AnimCubic){ cen, cen, cen, cen };
-            closed_a  = closed_b;
-        }
-        if (nb == 0u)
-        {
-            AnimVec3 cen = subpath_centroid(ca_buf, na);
-            nb = 1u;
-            cb_buf[0] = (AnimCubic){ cen, cen, cen, cen };
-            closed_b  = closed_a;
-        }
-
-        resample_subpath_cubics(ca_buf, na, nm);
-        resample_subpath_cubics(cb_buf, nb, nm);
-        if (closed_a && closed_b)
-            align_closed_rotation(ca_buf, cb_buf, nm);
-
-        c_off = s->cubic_count;
-        anim__ensure_cubic_cap(s, nm);
-        for (i = 0u; i < nm; ++i)
-        {
-            AnimCubic mc = {
-                .p0 = v3_lerp(ca_buf[i].p0, cb_buf[i].p0, alpha),
-                .p1 = v3_lerp(ca_buf[i].p1, cb_buf[i].p1, alpha),
-                .p2 = v3_lerp(ca_buf[i].p2, cb_buf[i].p2, alpha),
-                .p3 = v3_lerp(ca_buf[i].p3, cb_buf[i].p3, alpha),
-            };
-            if (has_parent)
+            for (si = 0u; si < sp_max; ++si)
             {
-                bake_cubic_to_world(inv_parent, mc, &s->cubics[c_off + i]);
-            }
-            else
-            {
-                s->cubics[c_off + i] = mc;
+                pair_a[si] = (int32_t)si;
+                pair_b[si] = (int32_t)si;
             }
         }
-        s->cubic_count               += nm;
-        s->subpaths[new_sub_off + si] = (SubpathMeta){ c_off, nm, closed_a || closed_b };
+        else
+        {
+            AnimVec3 *cen_a  = (AnimVec3 *)malloc((size_t)sp_a * sizeof *cen_a);
+            AnimVec3 *cen_b  = (AnimVec3 *)malloc((size_t)sp_b * sizeof *cen_b);
+            uint8_t  *used_b = (uint8_t *)calloc(sp_b, sizeof *used_b);
+            uint32_t  out_n  = 0u;
+            uint32_t  i, j;
+
+            MU_ASSERT(cen_a != NULL && cen_b != NULL && used_b != NULL);
+            for (i = 0u; i < sp_a; ++i)
+                cen_a[i] = subpath_centroid_in_frame(snap_a, ha, i, to_frame_a);
+            for (j = 0u; j < sp_b; ++j)
+                cen_b[j] = subpath_centroid_in_frame(snap_b, hb, j, to_frame_b);
+
+            for (i = 0u; i < sp_a; ++i)
+            {
+                int32_t best_j = -1;
+                float   best_d = 1e30f;
+                for (j = 0u; j < sp_b; ++j)
+                {
+                    float d;
+                    if (used_b[j])
+                        continue;
+                    d = v3_dist_sq(cen_a[i], cen_b[j]);
+                    if (d < best_d)
+                    {
+                        best_d = d;
+                        best_j = (int32_t)j;
+                    }
+                }
+                if (best_j >= 0)
+                    used_b[best_j] = 1u;
+                pair_a[out_n] = (int32_t)i;
+                pair_b[out_n] = best_j;
+                out_n++;
+            }
+            for (j = 0u; j < sp_b; ++j)
+            {
+                if (!used_b[j])
+                {
+                    pair_a[out_n] = -1;
+                    pair_b[out_n] = (int32_t)j;
+                    out_n++;
+                }
+            }
+            MU_ASSERT(out_n == sp_max);
+            free(cen_a);
+            free(cen_b);
+            free(used_b);
+        }
+
+        new_sub_off = s->subpath_count;
+        anim__ensure_subpath_cap(s, sp_max);
+        hd = &s->hot[dst_id.index];
+        hd->subpath_offset = new_sub_off;
+        hd->subpath_count  = sp_max;
+        s->subpath_count  += sp_max;
+
+        for (si = 0u; si < sp_max; ++si)
+        {
+            int32_t  ai = pair_a[si];
+            int32_t  bi = pair_b[si];
+            uint32_t na = 0u, nb = 0u, nm, i;
+            bool     closed_a = false, closed_b = false;
+            uint32_t c_off;
+
+            if (ai >= 0)
+            {
+                SubpathMeta sma = snap_a->subpaths[ha->subpath_offset + (uint32_t)ai];
+                na       = sma.cubic_count;
+                closed_a = sma.closed;
+            }
+            if (bi >= 0)
+            {
+                SubpathMeta smb = snap_b->subpaths[hb->subpath_offset + (uint32_t)bi];
+                nb       = smb.cubic_count;
+                closed_b = smb.closed;
+            }
+            nm = MU_MAX(na, nb);
+            if (nm == 0u)
+            {
+                s->subpaths[new_sub_off + si] = (SubpathMeta){ 0u, 0u, false };
+                continue;
+            }
+            if (nm > buf_cap)
+            {
+                if (ca_buf != stack_a) free(ca_buf);
+                if (cb_buf != stack_b) free(cb_buf);
+                buf_cap = nm;
+                ca_buf = (AnimCubic *)malloc((size_t)buf_cap * sizeof *ca_buf);
+                cb_buf = (AnimCubic *)malloc((size_t)buf_cap * sizeof *cb_buf);
+                MU_ASSERT(ca_buf && cb_buf);
+            }
+
+            if (ai >= 0)
+            {
+                SubpathMeta sma = snap_a->subpaths[ha->subpath_offset + (uint32_t)ai];
+                for (i = 0u; i < na; ++i)
+                {
+                    if (a_in_frame)
+                        ca_buf[i] = snap_a->cubics[sma.cubic_offset + i];
+                    else
+                        bake_cubic_to_world(to_frame_a, snap_a->cubics[sma.cubic_offset + i], &ca_buf[i]);
+                }
+            }
+            if (bi >= 0)
+            {
+                SubpathMeta smb = snap_b->subpaths[hb->subpath_offset + (uint32_t)bi];
+                for (i = 0u; i < nb; ++i)
+                {
+                    if (b_in_frame)
+                        cb_buf[i] = snap_b->cubics[smb.cubic_offset + i];
+                    else
+                        bake_cubic_to_world(to_frame_b, snap_b->cubics[smb.cubic_offset + i], &cb_buf[i]);
+                }
+            }
+            if (na == 0u)
+            {
+                AnimVec3 cen = subpath_centroid(cb_buf, nb);
+                na = 1u;
+                ca_buf[0] = (AnimCubic){ cen, cen, cen, cen };
+                closed_a  = closed_b;
+            }
+            if (nb == 0u)
+            {
+                AnimVec3 cen = subpath_centroid(ca_buf, na);
+                nb = 1u;
+                cb_buf[0] = (AnimCubic){ cen, cen, cen, cen };
+                closed_b  = closed_a;
+            }
+
+            resample_subpath_cubics(ca_buf, na, nm);
+            resample_subpath_cubics(cb_buf, nb, nm);
+
+            if (closed_a && closed_b)
+            {
+                /* Opposite winding would make a closed shape interpolate
+                   through itself; reverse B first, then cyclically align so
+                   the seam does not jump between cubics. */
+                float area_a = subpath_signed_area(ca_buf, nm);
+                float area_b = subpath_signed_area(cb_buf, nm);
+                if (area_a * area_b < 0.0f)
+                    reverse_subpath_cubics(cb_buf, nm);
+                align_closed_rotation(ca_buf, cb_buf, nm);
+            }
+            else if (!closed_a && !closed_b && nm > 1u)
+            {
+                /* Open paths: prefer matching start-to-start. */
+                float d_fwd = v3_dist_sq(ca_buf[0].p0, cb_buf[0].p0) +
+                              v3_dist_sq(ca_buf[nm - 1u].p3, cb_buf[nm - 1u].p3);
+                float d_rev = v3_dist_sq(ca_buf[0].p0, cb_buf[nm - 1u].p3) +
+                              v3_dist_sq(ca_buf[nm - 1u].p3, cb_buf[0].p0);
+                if (d_rev < d_fwd)
+                    reverse_subpath_cubics(cb_buf, nm);
+            }
+
+            c_off = s->cubic_count;
+            anim__ensure_cubic_cap(s, nm);
+            for (i = 0u; i < nm; ++i)
+            {
+                s->cubics[c_off + i] = (AnimCubic){
+                    .p0 = v3_lerp(ca_buf[i].p0, cb_buf[i].p0, alpha),
+                    .p1 = v3_lerp(ca_buf[i].p1, cb_buf[i].p1, alpha),
+                    .p2 = v3_lerp(ca_buf[i].p2, cb_buf[i].p2, alpha),
+                    .p3 = v3_lerp(ca_buf[i].p3, cb_buf[i].p3, alpha),
+                };
+            }
+            s->cubic_count               += nm;
+            s->subpaths[new_sub_off + si] = (SubpathMeta){ c_off, nm, closed_a || closed_b };
+        }
+        free(pair_a);
+        free(pair_b);
     }
     if (ca_buf != stack_a) free(ca_buf);
     if (cb_buf != stack_b) free(cb_buf);
 }
+
 
 /* --------------------------------------------------------------- snapshots */
 
@@ -4448,6 +5160,7 @@ AnimScene *anim__snapshot_clone(const AnimScene *src)
     dst->ambient_phase        = src->ambient_phase;
     dst->bg_top               = src->bg_top;
     dst->bg_bot               = src->bg_bot;
+    dst->color_interp_space   = src->color_interp_space;
     dst->has_traced_paths   = src->has_traced_paths;
     dst->zoom_inset_enable  = src->zoom_inset_enable;
     dst->zoom_inset_cam     = src->zoom_inset_cam;
@@ -4467,6 +5180,8 @@ AnimScene *anim__snapshot_clone(const AnimScene *src)
     dst->saved_camera       = src->saved_camera;
     dst->has_saved_camera   = src->has_saved_camera;
     dst->sim_time           = src->sim_time;
+    dst->sim_accum          = src->sim_accum;
+    dst->sim_step           = src->sim_step;
     snprintf(dst->cache_dir, sizeof dst->cache_dir, "%s", src->cache_dir);
     return dst;
 }
@@ -4568,6 +5283,7 @@ void anim__snapshot_restore(AnimScene *dst, const AnimScene *snap)
     dst->ambient_phase        = snap->ambient_phase;
     dst->bg_top               = snap->bg_top;
     dst->bg_bot               = snap->bg_bot;
+    dst->color_interp_space   = snap->color_interp_space;
     dst->has_traced_paths   = snap->has_traced_paths;
     dst->zoom_inset_enable  = snap->zoom_inset_enable;
     dst->zoom_inset_cam     = snap->zoom_inset_cam;
@@ -4583,6 +5299,8 @@ void anim__snapshot_restore(AnimScene *dst, const AnimScene *snap)
     dst->saved_camera       = snap->saved_camera;
     dst->has_saved_camera   = snap->has_saved_camera;
     dst->sim_time           = snap->sim_time;
+    dst->sim_accum          = snap->sim_accum;
+    dst->sim_step           = snap->sim_step;
 }
 
 void anim__snapshot_free(AnimScene *snap)
@@ -4614,6 +5332,69 @@ AnimSpec anim_anim_create(AnimId target)                { return make_spec(ANIM_
 AnimSpec anim_anim_uncreate(AnimId target)              { return make_spec(ANIM_KIND_UNCREATE, target); }
 AnimSpec anim_anim_write(AnimId target)                 { return make_spec(ANIM_KIND_WRITE, target); }
 AnimSpec anim_anim_draw_border_then_fill(AnimId target) { return make_spec(ANIM_KIND_DRAW_BORDER_THEN_FILL, target); }
+AnimSpec anim_anim_draw_stroke(AnimId target)           { return make_spec(ANIM_KIND_DRAW_STROKE, target); }
+AnimSpec anim_anim_draw_fill(AnimId target)             { return make_spec(ANIM_KIND_DRAW_FILL, target); }
+AnimSpec anim_anim_draw_stroke_and_fill(AnimId target)  { return make_spec(ANIM_KIND_DRAW_STROKE_AND_FILL, target); }
+AnimSpec anim_anim_fill_fade(AnimId target)             { return make_spec(ANIM_KIND_FILL_FADE, target); }
+
+AnimSpec anim_anim_reveal_kind(AnimId target, AnimRevealKind kind)
+{
+    AnimReveal r = anim_reveal_default(kind);
+    return anim_anim_reveal_op(target, &r);
+}
+
+AnimSpec anim_anim_reveal_op(AnimId target, const AnimReveal *reveal)
+{
+    AnimSpec sp = make_spec(ANIM_KIND_REVEAL_LAYERS, target);
+    if (reveal)
+    {
+        sp.reveals[0]  = *reveal;
+        sp.reveal_count = 1u;
+    }
+    return sp;
+}
+
+AnimSpec anim_anim_reveal_layers(AnimId target, const AnimReveal *layers, uint32_t count)
+{
+    AnimSpec sp = make_spec(ANIM_KIND_REVEAL_LAYERS, target);
+    uint32_t i;
+    if (!layers)
+        count = 0u;
+    sp.reveal_count = (uint8_t)MU_MIN(count, (uint32_t)ANIM_MAX_REVEAL_LAYERS);
+    for (i = 0u; i < sp.reveal_count; ++i)
+    {
+        sp.reveals[i] = layers[i];
+        sp.reveals[i].layer = (uint8_t)i;
+    }
+    return sp;
+}
+
+void anim_set_reveal_layers(AnimScene *s, AnimId id, const AnimReveal *layers, uint32_t count)
+{
+    VMobHot *h = anim__hot(s, id);
+    uint32_t i;
+    if (!h)
+        return;
+    h->reveal_count = (uint8_t)MU_MIN(count, (uint32_t)ANIM_MAX_REVEAL_LAYERS);
+    for (i = 0u; i < h->reveal_count; ++i)
+    {
+        h->reveals[i] = layers[i];
+        h->reveals[i].layer = (uint8_t)i;
+    }
+}
+
+AnimSpec anim_anim_reveal(AnimId target, AnimRevealMode mode)
+{
+    switch (mode)
+    {
+    case ANIM_REVEAL_DRAW_FILL:             return make_spec(ANIM_KIND_DRAW_FILL, target);
+    case ANIM_REVEAL_DRAW_STROKE_AND_FILL:  return make_spec(ANIM_KIND_DRAW_STROKE_AND_FILL, target);
+    case ANIM_REVEAL_FILL_FADE:             return make_spec(ANIM_KIND_FILL_FADE, target);
+    case ANIM_REVEAL_BORDER_THEN_FILL:      return make_spec(ANIM_KIND_DRAW_BORDER_THEN_FILL, target);
+    case ANIM_REVEAL_DRAW_STROKE:
+    default:                                return make_spec(ANIM_KIND_DRAW_STROKE, target);
+    }
+}
 AnimSpec anim_anim_grow_from_center(AnimId target)      { return make_spec(ANIM_KIND_GROW_FROM_CENTER, target); }
 AnimSpec anim_anim_grow_arrow(AnimId target)            { return make_spec(ANIM_KIND_GROW_ARROW, target); }
 AnimSpec anim_anim_transform(AnimId src, AnimId dst)    { AnimSpec sp = make_spec(ANIM_KIND_TRANSFORM, src); sp.other = dst; return sp; }
@@ -5868,6 +6649,191 @@ static void eval_step_ex(AnimScene *s, const TimelineStep *step, float raw_u, bo
         if (!ANIM_ID_VALID(sp->target))
             continue;
 
+        if (sp->kind == ANIM_KIND_REVEAL_LAYERS)
+        {
+            uint32_t need = anim__count_subtree(step->before, sp->target);
+            AnimId  *mobs = (AnimId *)malloc((size_t)MU_MAX(need, 1u) * sizeof *mobs);
+            uint32_t mc = 0u, mi, k;
+
+            MU_ASSERT(mobs != NULL);
+            anim__collect_subtree(step->before, sp->target, mobs, &mc, need);
+            for (mi = 0u; mi < mc; ++mi)
+            {
+                uint32_t       idx = mobs[mi].index;
+                const VMobHot *orig = &step->before->hot[idx];
+                VMobHot       *h    = &s->hot[idx];
+                float          path_u = u;
+
+                /* Layers compose as a per-channel *union of revealed area*:
+                   every layer contributes a visibility mask for the channels it
+                   addresses, and the final channel visibility is the maximum.
+                   Channels no layer addresses stay hidden, so `stroke_reveal()`
+                   alone never leaks a fully-filled shape.  This keeps the
+                   combination order-independent (unlike multiplicative
+                   accumulation into the color's alpha). */
+                float fill_vis = 0.0f, stroke_vis = 0.0f;
+                float u_max = 0.0f;
+                bool  fill_addressed = false, stroke_addressed = false;
+                bool  path_reveals_fill = false, stroke_only_path = false;
+
+                for (k = 0u; k < sp->reveal_count; ++k)
+                {
+                    uint8_t pch = sp->reveals[k].channels ? sp->reveals[k].channels
+                                                          : ANIM_REVEAL_CHANNEL_BOTH;
+                    if (sp->reveals[k].kind != ANIM_REVEAL_KIND_PATH)
+                        continue;
+                    if (pch & ANIM_REVEAL_CHANNEL_FILL)
+                        path_reveals_fill = true;
+                    else if (pch & ANIM_REVEAL_CHANNEL_STROKE)
+                        stroke_only_path = true;
+                }
+                /* Split mode: the path layer only draws the stroke while some
+                   other layer owns the fill, so the fill must not be clipped
+                   by the pen.  Geometry stays whole; the shader masks the
+                   stroke by arc length. */
+                {
+                    bool fill_layer = false;
+                    for (k = 0u; k < sp->reveal_count; ++k)
+                    {
+                        uint8_t fch = sp->reveals[k].channels ? sp->reveals[k].channels
+                                                              : ANIM_REVEAL_CHANNEL_BOTH;
+                        if (sp->reveals[k].kind != ANIM_REVEAL_KIND_PATH &&
+                            (fch & ANIM_REVEAL_CHANNEL_FILL))
+                            fill_layer = true;
+                    }
+                    h->split_trim = stroke_only_path && fill_layer && !path_reveals_fill;
+                }
+
+                h->trim_start      = orig->trim_start;
+                h->trim_end        = orig->trim_end;
+                h->trim_sequential = orig->trim_sequential;
+                h->trim_curvature  = 0.0f;
+                h->reveal_count    = 0u;
+                h->in_scene        = true;
+                h->visible         = (u > 0.0f) || final_commit;
+
+                for (k = 0u; k < sp->reveal_count; ++k)
+                {
+                    AnimReveal lr = sp->reveals[k];
+                    float      span = lr.end - lr.start;
+                    float      lt   = (span > 1e-5f) ? MU_CLAMP((u - lr.start) / span, 0.0f, 1.0f)
+                                                    : ((u >= lr.end) ? 1.0f : 0.0f);
+                    uint8_t    ch   = lr.channels ? lr.channels : ANIM_REVEAL_CHANNEL_BOTH;
+                    float      mf   = (ch & ANIM_REVEAL_CHANNEL_FILL) ? lt : 0.0f;
+                    float      ms   = (ch & ANIM_REVEAL_CHANNEL_STROKE) ? lt : 0.0f;
+
+                    lr.progress = lt;
+                    switch (lr.kind)
+                    {
+                    case ANIM_REVEAL_KIND_PATH:
+                        h->trim_start = 0.0f;
+                        /* In split mode the renderer keeps the geometry whole
+                           and uploads this range as a stroke arc mask; in the
+                           normal mode it trims the geometry so the fill can
+                           follow the pen. */
+                        h->trim_end        = lt;
+                        h->trim_sequential = (lr.flags & 0x1u) != 0u && !h->split_trim;
+                        /* bit1: curvature-aware pen speed, lambda = speed. */
+                        h->trim_curvature  = (lr.flags & 0x2u) ? MU_MAX(lr.speed, 0.0f) : 0.0f;
+                        /* The partial trim itself already hides the undrawn
+                           part of the stroke; the fill follows the pen. */
+                        ms = (ch & ANIM_REVEAL_CHANNEL_STROKE) ? 1.0f : 0.0f;
+                        if (ch & ANIM_REVEAL_CHANNEL_FILL)
+                        {
+                            /* A partially drawn closed contour is filled along
+                               its revealed boundary (chord closure).  An open
+                               contour has no interior until it is complete, so
+                               its fill is held at zero and appears when the
+                               contour closes - documented behavior instead of
+                               silently rendering an invented region. */
+                            bool safe = mob_partial_fill_safe(step->before, idx,
+                                                              h->trim_sequential);
+                            mf = safe ? lt : (lt >= 1.0f ? 1.0f : 0.0f);
+                        }
+                        else
+                            mf = 0.0f;
+                        path_u = lt;
+                        break;
+                    case ANIM_REVEAL_KIND_FILL_FADE:
+                        mf = (ch & ANIM_REVEAL_CHANNEL_FILL) ? lt : 0.0f;
+                        ms = (ch & ANIM_REVEAL_CHANNEL_STROKE) ? lt : 0.0f;
+                        break;
+                    case ANIM_REVEAL_KIND_GROW:
+                        if (idx == sp->target.index)
+                        {
+                            float    sc = MU_MAX(lt, 0.001f);
+                            AnimVec3 o  = lr.origin;
+                            h->scale = ANIM_V3(orig->scale.x * sc, orig->scale.y * sc, orig->scale.z * sc);
+                            h->pos   = ANIM_V3(o.x + (orig->pos.x - o.x) * sc,
+                                               o.y + (orig->pos.y - o.y) * sc,
+                                               o.z + (orig->pos.z - o.z) * sc);
+                            mark_subtree_dirty(s, idx);
+                        }
+                        /* Scaling is the reveal; the shader does no masking. */
+                        mf = (ch & ANIM_REVEAL_CHANNEL_FILL) ? 1.0f : 0.0f;
+                        ms = (ch & ANIM_REVEAL_CHANNEL_STROKE) ? 1.0f : 0.0f;
+                        break;
+                    case ANIM_REVEAL_KIND_CUSTOM:
+                    case ANIM_REVEAL_KIND_RADIAL:
+                    case ANIM_REVEAL_KIND_ELLIPTICAL:
+                    case ANIM_REVEAL_KIND_WIPE:
+                    case ANIM_REVEAL_KIND_DISTANCE:
+                    case ANIM_REVEAL_KIND_WAVEFRONT:
+                    case ANIM_REVEAL_KIND_NOISE:
+                    case ANIM_REVEAL_KIND_VORONOI:
+                        if (h->reveal_count < ANIM_MAX_REVEAL_LAYERS)
+                            h->reveals[h->reveal_count++] = lr;
+                        /* The mask lives on the GPU; the CPU keeps full alpha. */
+                        mf = (ch & ANIM_REVEAL_CHANNEL_FILL) ? 1.0f : 0.0f;
+                        ms = (ch & ANIM_REVEAL_CHANNEL_STROKE) ? 1.0f : 0.0f;
+                        break;
+                    default:
+                        break;
+                    }
+                    if (mf > fill_vis)
+                        fill_vis = mf;
+                    if (ms > stroke_vis)
+                        stroke_vis = ms;
+                    if ((ch & ANIM_REVEAL_CHANNEL_FILL) != 0u)
+                        fill_addressed = true;
+                    if ((ch & ANIM_REVEAL_CHANNEL_STROKE) != 0u)
+                        stroke_addressed = true;
+                    if (lt > u_max)
+                        u_max = lt;
+                }
+                (void)path_u;
+                /* A channel the effect never mentions still has to reach its
+                   natural appearance, so it settles over the last 15% instead
+                   of snapping on the frame the reveal commits. */
+                {
+                    float settle = MU_CLAMP((u_max - 0.85f) / 0.15f, 0.0f, 1.0f);
+                    if (!fill_addressed)
+                        fill_vis = settle;
+                    if (!stroke_addressed)
+                        stroke_vis = settle;
+                }
+                h->fill_color.a   = orig->fill_color.a * fill_vis;
+                h->stroke_color.a = orig->stroke_color.a * stroke_vis;
+                if (final_commit)
+                {
+                    h->trim_start      = orig->trim_start;
+                    h->trim_end        = orig->trim_end;
+                    h->trim_sequential = orig->trim_sequential;
+                    h->trim_curvature  = orig->trim_curvature;
+                    h->split_trim      = orig->split_trim;
+                    h->fill_color.a    = orig->fill_color.a;
+                    h->stroke_color.a  = orig->stroke_color.a;
+                    h->reveal_count    = 0u;
+                    /* A finished reveal leaves the shape in the scene: the
+                       effect adds it, exactly like create/write do. */
+                    h->visible         = true;
+                    h->in_scene        = true;
+                }
+            }
+            free(mobs);
+            continue;
+        }
+
         if (sp->kind == ANIM_KIND_CUSTOM)
         {
             if (sp->fn_ptr)
@@ -6652,39 +7618,77 @@ static void eval_step_ex(AnimScene *s, const TimelineStep *step, float raw_u, bo
             switch (sp->kind)
             {
             case ANIM_KIND_CREATE:
+            case ANIM_KIND_DRAW_STROKE:
             case ANIM_KIND_WRITE:
+            case ANIM_KIND_DRAW_FILL:
+            case ANIM_KIND_DRAW_STROKE_AND_FILL:
+            case ANIM_KIND_FILL_FADE:
             case ANIM_KIND_DRAW_BORDER_THEN_FILL:
             {
                 const VMobHot *orig = &step->before->hot[idx];
+                float          trim_end   = 1.0f;
+                float          fill_alpha = orig->fill_color.a;
+                float          stroke_a   = orig->stroke_color.a;
+
                 h->in_scene = true;
                 h->visible  = (lu > 0.0f);
-                if (lu < 0.72f)
+
+                switch (sp->kind)
                 {
-                    h->trim_start   = 0.0f;
-                    h->trim_end     = lu / 0.72f;
-                    h->fill_color.a = orig->fill_color.a * MU_CLAMP((lu - 0.35f) / 0.37f, 0.0f, 1.0f);
+                case ANIM_KIND_CREATE:
+                case ANIM_KIND_DRAW_STROKE:
+                    /* Native v1 Create: reveal the stroke, then fade fill in
+                       over the last 15%.  The old `(lu-0.35)/0.37` ramp was
+                       visible while the path was still partial and restarted
+                       at lu=0.72; this removes both the pop and the earlier
+                       fill smear. */
+                    trim_end   = MU_CLAMP(lu, 0.0f, 1.0f);
+                    fill_alpha = orig->fill_color.a * MU_CLAMP((lu - 0.85f) / 0.15f, 0.0f, 1.0f);
+                    break;
+                case ANIM_KIND_WRITE:
+                    /* Manim-style Write: stroke and fill share the reveal, but
+                       fill lags the pen so text is legible while it is drawn. */
+                    trim_end   = MU_CLAMP(lu, 0.0f, 1.0f);
+                    fill_alpha = orig->fill_color.a * MU_CLAMP((lu - 0.15f) / 0.85f, 0.0f, 1.0f);
+                    break;
+                case ANIM_KIND_DRAW_FILL:
+                    /* Progressive fill reveal: trim the geometry while the
+                       stroke is suppressed, then settle the stroke at the end. */
+                    trim_end   = MU_CLAMP(lu, 0.0f, 1.0f);
+                    fill_alpha = orig->fill_color.a;
+                    stroke_a   = orig->stroke_color.a * MU_CLAMP((lu - 0.85f) / 0.15f, 0.0f, 1.0f);
+                    break;
+                case ANIM_KIND_DRAW_STROKE_AND_FILL:
+                    trim_end   = MU_CLAMP(lu, 0.0f, 1.0f);
+                    fill_alpha = orig->fill_color.a;
+                    break;
+                case ANIM_KIND_FILL_FADE:
+                    trim_end   = 1.0f;
+                    fill_alpha = orig->fill_color.a * MU_CLAMP(lu, 0.0f, 1.0f);
+                    break;
+                case ANIM_KIND_DRAW_BORDER_THEN_FILL:
+                    /* Border completes at 55%; fill only starts at that exact
+                       boundary so there is no one-frame opacity jump. */
+                    trim_end   = MU_CLAMP(lu / 0.55f, 0.0f, 1.0f);
+                    fill_alpha = orig->fill_color.a * MU_CLAMP((lu - 0.55f) / 0.45f, 0.0f, 1.0f);
+                    break;
+                default:
+                    break;
                 }
-                else
-                {
-                    /* lu >= 0.72: the branch-1 fill ramp already completed at
-                       (0.72-0.35)/0.37 == 1.0.  Hold the original alpha instead of
-                       restarting a second ramp (which popped fill 100% -> 44% in one
-                       frame at lu=0.72, then faded back up). */
-                    h->trim_start   = 0.0f;
-                    h->trim_end     = 1.0f;
-                    h->fill_color.a = orig->fill_color.a;
-                }
-                if (sp->kind == ANIM_KIND_DRAW_BORDER_THEN_FILL)
-                {
-                    h->trim_end     = MU_CLAMP(lu * 2.0f, 0.0f, 1.0f);
-                    h->fill_color.a = orig->fill_color.a * MU_CLAMP((lu - 0.5f) * 2.0f, 0.0f, 1.0f);
-                }
+
+                h->trim_start      = 0.0f;
+                h->trim_end        = trim_end;
+                h->trim_sequential = false;
+                h->trim_curvature  = 0.0f;
+                h->fill_color.a    = fill_alpha;
+                h->stroke_color.a  = stroke_a;
                 if (final_commit)
                 {
-                    h->trim_start   = orig->trim_start;
-                    h->trim_end     = orig->trim_end;
-                    h->fill_color.a = orig->fill_color.a;
-                    h->visible      = true;
+                    h->trim_start     = orig->trim_start;
+                    h->trim_end       = orig->trim_end;
+                    h->fill_color.a   = orig->fill_color.a;
+                    h->stroke_color.a = orig->stroke_color.a;
+                    h->visible        = true;
                 }
                 break;
             }
@@ -6976,9 +7980,9 @@ static void eval_step_ex(AnimScene *s, const TimelineStep *step, float raw_u, bo
 
             case ANIM_KIND_SET_COLOR:
                 if (b->fill_color.a > 0.0f)
-                    h->fill_color = anim_color_lerp_oklab(b->fill_color, sp->color, u);
+                    h->fill_color = anim_color_lerp_space(b->fill_color, sp->color, u, s->color_interp_space);
                 if (b->stroke_color.a > 0.0f)
-                    h->stroke_color = anim_color_lerp_oklab(b->stroke_color, sp->color, u);
+                    h->stroke_color = anim_color_lerp_space(b->stroke_color, sp->color, u, s->color_interp_space);
                 break;
 
             case ANIM_KIND_SET_OPACITY:

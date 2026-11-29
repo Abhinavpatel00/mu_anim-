@@ -31,8 +31,21 @@ typedef struct GpuAnimShape {
     float clip_box[4];
     float sheen_color[4];
     float extra[4];
+    float reveal_origin[4]; /* xy = origin_px, z = radius_px, w = angle      */
+    float reveal_params[4]; /* x = kind, y = progress, z = soft_px, w = aspect */
+    float reveal_extra[4];  /* x = channel flags, y = seed, zw = reserved     */
+    /* Second region mask so two layered reveal operators (for example two
+       wavefronts, or a wipe plus a radial) can run on one shape.  kind 0 means
+       "unused"; the shader unions the masks of the layers that address a
+       channel, matching the CPU layer composition. */
+    float reveal2_origin[4];
+    float reveal2_params[4];
+    float reveal2_extra[4];
+    /* x = stroke trim start (0..1), y = stroke trim end (0..1),
+       z = total stroke arc length in px (0 = no arc mask), w = reserved. */
+    float trim_params[4];
 } GpuAnimShape;
-_Static_assert(sizeof(GpuAnimShape) == 160, "GpuAnimShape ABI mismatch");
+_Static_assert(sizeof(GpuAnimShape) == 272, "GpuAnimShape ABI mismatch");
 
 typedef struct GpuAnimGrad {
     float    stops[8][4];
@@ -49,6 +62,11 @@ typedef struct GpuAnimQuadSeg {
     uint32_t meta[4];
 } GpuAnimQuadSeg;
 _Static_assert(sizeof(GpuAnimQuadSeg) == 96, "GpuAnimQuadSeg ABI mismatch");
+
+static uint32_t custom_reveal_clip(const AnimScene *scene, uint32_t mob_idx, const AnimReveal *rv,
+                                   const AnimCubic *src, const SubpathMeta *subs, uint32_t sub_n,
+                                   AnimCubic *out, SubpathMeta *out_subs,
+                                   uint32_t max_cubics, uint32_t max_subs);
 
 typedef struct GpuSurfaceVert {
     float pos_u[4];
@@ -1062,6 +1080,9 @@ static void render_scene_camera_to_hdr(AnimRenderer *r, AnimScene *scene, const 
             bool               has_fill   = (hm->fill_color.a * lf->eff_opacity) > 1e-4f || (cm->fill_grad_mode > 0u && cm->fill_grad_c2.a * lf->eff_opacity > 1e-4f);
             bool               has_stroke = (hm->stroke_color.a * lf->eff_opacity) > 1e-4f && hm->stroke_width > 1e-3f;
             bool               has_bg_st  = (hm->bg_stroke_width > 1e-3f) && (cm->bg_stroke_color.a * lf->eff_opacity > 1e-4f);
+            const AnimReveal  *reveal_region = NULL;
+            const AnimReveal  *reveal_region2 = NULL;
+            const AnimReveal  *reveal_custom = NULL;
             float              box_min_x  = 1e30f, box_min_y = 1e30f, box_max_x = -1e30f, box_max_y = -1e30f;
             float              max_hw_px  = 0.0f;
             float              z_ndc_sum  = 0.0f;
@@ -1081,17 +1102,61 @@ static void render_scene_camera_to_hdr(AnimRenderer *r, AnimScene *scene, const 
 
             mu_vm_arena_reset(&r->shape_scratch);
 
-            if (hm->trim_start > 1e-4f || hm->trim_end < 1.0f - 1e-4f)
+            {
+                uint32_t li;
+                for (li = 0u; li < hm->reveal_count; ++li)
+                {
+                    const AnimReveal *lr = &hm->reveals[li];
+                    if (lr->kind == ANIM_REVEAL_KIND_CUSTOM)
+                        reveal_custom = lr;
+                    else if (lr->kind >= ANIM_REVEAL_KIND_RADIAL &&
+                             lr->kind <= ANIM_REVEAL_KIND_VORONOI)
+                    {
+                        if (!reveal_region)
+                            reveal_region = lr;
+                        else if (!reveal_region2)
+                            reveal_region2 = lr;
+                    }
+                }
+            }
+
+            if (!hm->split_trim && (hm->trim_start > 1e-4f || hm->trim_end < 1.0f - 1e-4f))
             {
                 AnimCubic   *trim_cubics = (AnimCubic *)mu_vm_arena_alloc(&r->shape_scratch, total_c * 2u * sizeof *trim_cubics, 16);
                 SubpathMeta *trim_subs   = (SubpathMeta *)mu_vm_arena_alloc(&r->shape_scratch, sub_n * sizeof *trim_subs, 16);
                 uint32_t     tc = 0u, ts = 0u;
-                anim__vmob_trim_range(scene, lf->mob_idx, hm->trim_start, hm->trim_end,
-                                      trim_cubics, &tc, trim_subs, &ts, total_c * 2u, sub_n);
+                if (hm->trim_sequential)
+                    anim__vmob_trim_contours(scene, lf->mob_idx, hm->trim_start, hm->trim_end,
+                                             hm->trim_curvature, trim_cubics, &tc, trim_subs, &ts,
+                                             total_c * 2u, sub_n);
+                else
+                    anim__vmob_trim_range(scene, lf->mob_idx, hm->trim_start, hm->trim_end,
+                                          hm->trim_curvature, trim_cubics, &tc, trim_subs, &ts,
+                                          total_c * 2u, sub_n);
                 subs    = trim_subs;
                 cubs    = trim_cubics;
                 sub_n   = ts;
                 total_c = tc;
+                if (total_c == 0u)
+                    continue;
+            }
+
+            if (reveal_custom && reveal_custom->custom)
+            {
+                uint32_t   cc_cap = total_c * 17u + 4u;
+                AnimCubic *cc = (AnimCubic *)mu_vm_arena_alloc(&r->shape_scratch, cc_cap * sizeof *cc, 16);
+                SubpathMeta *cs = (SubpathMeta *)mu_vm_arena_alloc(&r->shape_scratch, MU_MAX(sub_n, 1u) * sizeof *cs, 16);
+                uint32_t    nc = custom_reveal_clip(scene, lf->mob_idx, reveal_custom, cubs, subs, sub_n,
+                                                    cc, cs, cc_cap, sub_n);
+                uint32_t    ti;
+                if (nc == 0u)
+                    continue;
+                subs = cs;
+                cubs = cc;
+                sub_n = nc;
+                total_c = 0u;
+                for (ti = 0u; ti < nc; ++ti)
+                    total_c += cs[ti].cubic_count;
                 if (total_c == 0u)
                     continue;
             }
@@ -1132,6 +1197,7 @@ static void render_scene_camera_to_hdr(AnimRenderer *r, AnimScene *scene, const 
                 }
             }
 
+            float stroke_arc_total = 0.0f;
             for (si = 0u; si < sub_n; ++si)
             {
                 SubpathMeta sm    = subs[si];
@@ -1211,6 +1277,7 @@ static void render_scene_camera_to_hdr(AnimRenderer *r, AnimScene *scene, const 
                     }
                     c_seen++;
                 }
+                stroke_arc_total += arc_s;
             }
 
             {
@@ -1258,6 +1325,13 @@ static void render_scene_camera_to_hdr(AnimRenderer *r, AnimScene *scene, const 
             shape_idx = shape_count++;
             gs        = &shapes[shape_idx];
             memset(gs, 0, sizeof *gs);
+            if (hm->split_trim)
+            {
+                /* Stroke-only arc mask: the fill keeps the whole geometry. */
+                gs->trim_params[0] = MU_CLAMP(hm->trim_start, 0.0f, 1.0f);
+                gs->trim_params[1] = MU_CLAMP(hm->trim_end, 0.0f, 1.0f);
+                gs->trim_params[2] = MU_MAX(stroke_arc_total, 1e-3f);
+            }
             gs->fill_color[0]   = hm->fill_color.r;
             gs->fill_color[1]   = hm->fill_color.g;
             gs->fill_color[2]   = hm->fill_color.b;
@@ -1328,6 +1402,67 @@ static void render_scene_camera_to_hdr(AnimRenderer *r, AnimScene *scene, const 
             gs->dash_params[1]  = hm->gap_px * (vh / 720.0f);
             gs->dash_params[2]  = hm->dash_offset_px * (vh / 720.0f);
             gs->dash_params[3]  = (float)cm->fill_grad_mode;
+
+            {
+                const AnimReveal *regions[2] = { reveal_region, reveal_region2 };
+                float            *o_arr[2]   = { gs->reveal_origin, gs->reveal2_origin };
+                float            *p_arr[2]   = { gs->reveal_params, gs->reveal2_params };
+                float            *e_arr[2]   = { gs->reveal_extra, gs->reveal2_extra };
+                int               ri;
+
+                for (ri = 0; ri < 2; ++ri)
+                {
+                    const AnimReveal *rv = regions[ri];
+                    float             op[2] = { vx, vy };
+                    float             dp[2] = { vx, vy };
+                    float             ow[3];
+                    float             dw[3];
+                    float             extent;
+                    AnimVec3          org, dir;
+
+                    o_arr[ri][2] = 0.0f;
+                    p_arr[ri][0] = 0.0f;
+                    p_arr[ri][1] = 0.0f;
+                    p_arr[ri][2] = 1.0f;
+                    p_arr[ri][3] = 1.0f;
+                    e_arr[ri][0] = 0.0f;
+                    e_arr[ri][1] = 0.0f;
+                    if (!rv)
+                        continue;
+
+                    org = rv->origin;
+                    dir = rv->direction;
+                    if (fabsf(dir.x) + fabsf(dir.y) + fabsf(dir.z) < 1e-6f)
+                        dir = ANIM_RIGHT;
+                    mu_mat4_transform_point(ow, hm->world_mat, (float[3]){ org.x, org.y, org.z });
+                    project_world_to_px_rect(cur_vp, cur_view, ANIM_V3(ow[0], ow[1], ow[2]),
+                                             vx, vy, vw, vh, op, NULL);
+                    dw[0] = hm->world_mat[0] * dir.x + hm->world_mat[4] * dir.y + hm->world_mat[8] * dir.z;
+                    dw[1] = hm->world_mat[1] * dir.x + hm->world_mat[5] * dir.y + hm->world_mat[9] * dir.z;
+                    dw[2] = hm->world_mat[2] * dir.x + hm->world_mat[6] * dir.y + hm->world_mat[10] * dir.z;
+                    project_world_to_px_rect(cur_vp, cur_view,
+                                             ANIM_V3(ow[0] + dw[0] * 0.1f, ow[1] + dw[1] * 0.1f, ow[2] + dw[2] * 0.1f),
+                                             vx, vy, vw, vh, dp, NULL);
+                    extent = 1.0f;
+                    extent = MU_MAX(extent, sqrtf((box_min_x - op[0]) * (box_min_x - op[0]) + (box_min_y - op[1]) * (box_min_y - op[1])));
+                    extent = MU_MAX(extent, sqrtf((box_max_x - op[0]) * (box_max_x - op[0]) + (box_min_y - op[1]) * (box_min_y - op[1])));
+                    extent = MU_MAX(extent, sqrtf((box_min_x - op[0]) * (box_min_x - op[0]) + (box_max_y - op[1]) * (box_max_y - op[1])));
+                    extent = MU_MAX(extent, sqrtf((box_max_x - op[0]) * (box_max_x - op[0]) + (box_max_y - op[1]) * (box_max_y - op[1])));
+                    o_arr[ri][0] = op[0];
+                    o_arr[ri][1] = op[1];
+                    o_arr[ri][2] = MU_MAX(extent, 1.0f);
+                    o_arr[ri][3] = (rv->kind == ANIM_REVEAL_KIND_WIPE)
+                        ? atan2f(dp[1] - op[1], dp[0] - op[0]) : rv->angle;
+                    p_arr[ri][0] = (float)rv->kind;
+                    p_arr[ri][1] = MU_CLAMP(rv->progress, 0.0f, 1.0f);
+                    p_arr[ri][2] = MU_CLAMP(rv->softness * extent, 0.5f, MU_MAX(extent, 1.0f));
+                    p_arr[ri][3] = (rv->kind == ANIM_REVEAL_KIND_ELLIPTICAL ||
+                                    rv->kind == ANIM_REVEAL_KIND_VORONOI)
+                        ? MU_CLAMP(rv->speed, 0.05f, 20.0f) : 1.0f;
+                    e_arr[ri][0] = (float)(rv->channels ? rv->channels : ANIM_REVEAL_CHANNEL_BOTH);
+                    e_arr[ri][1] = (float)(rv->seed & 0xffffu);
+                }
+            }
 
             if (cm->has_clip)
             {
@@ -1768,6 +1903,99 @@ static void render_sub_viewport(AnimRenderer *r, AnimScene *scene, const AnimRen
         .border_width = border_w,
     };
     render_scene_camera_to_hdr(r, scene, opts, hdr_target, cam, ix, iy, iw, ih, &cfg);
+}
+
+static float rv_len(AnimVec3 v)
+{
+    return sqrtf(v.x * v.x + v.y * v.y + v.z * v.z);
+}
+
+/*
+ * CPU custom reveal: sample the path and keep contiguous runs where the
+ * user callback reports coverage.  This is explicitly a CPU path/stroke mask
+ * (fill follows the surviving contour, so holes/self-intersections are only as
+ * good as the contour).  Region/GPU operators do not take this path.
+ */
+static uint32_t custom_reveal_clip(const AnimScene *scene, uint32_t mob_idx, const AnimReveal *rv,
+                                   const AnimCubic *src, const SubpathMeta *subs, uint32_t sub_n,
+                                   AnimCubic *out, SubpathMeta *out_subs,
+                                   uint32_t max_cubics, uint32_t max_subs)
+{
+    const VMobHot *hm = &scene->hot[mob_idx];
+    const uint32_t samples = 16u;
+    uint32_t       oc = 0u, os = 0u;
+    uint32_t       si, ci, k;
+    uint32_t       total_c = 0u, seen = 0u;
+    float          total_samples;
+
+    if (!rv->custom || sub_n == 0u)
+        return 0u;
+    for (si = 0u; si < sub_n; ++si)
+        total_c += subs[si].cubic_count;
+    if (total_c == 0u)
+        return 0u;
+    total_samples = (float)(total_c * samples);
+
+    for (si = 0u; si < sub_n; ++si)
+    {
+        SubpathMeta sm = subs[si];
+        uint32_t    sub_start = oc;
+        bool        sub_full  = true;
+        for (ci = 0u; ci < sm.cubic_count; ++ci)
+        {
+            AnimCubic c = src[sm.cubic_offset + ci];
+            bool      vis[17];
+            for (k = 0u; k <= samples; ++k)
+            {
+                AnimVec3 p, tng;
+                AnimRevealContext ctx;
+                float    t = (float)k / (float)samples;
+                anim__cubic_eval(c, t, &p);
+                anim__cubic_tangent(c, t, &tng);
+                ctx.progress      = rv->progress;
+                ctx.position      = p;
+                ctx.origin        = rv->origin;
+                ctx.distance      = rv_len(ANIM_V3(p.x - rv->origin.x, p.y - rv->origin.y, p.z - rv->origin.z));
+                ctx.path_position = (float)(seen + k) / total_samples;
+                ctx.tangent       = tng;
+                vis[k] = rv->custom(&ctx, rv->user) > 0.5f;
+            }
+            seen += samples;
+
+            k = 0u;
+            while (k <= samples)
+            {
+                uint32_t k0, k1;
+                if (!vis[k]) { k++; continue; }
+                k0 = k;
+                while (k <= samples && vis[k]) k++;
+                k1 = k;
+                if (k0 > 0u || k1 < samples)
+                    sub_full = false;
+                if (k1 <= k0)
+                    continue;
+                if (oc + 1u >= max_cubics)
+                    break;
+                {
+                    float u0 = (float)k0 / (float)samples;
+                    float u1 = (float)k1 / (float)samples;
+                    AnimCubic sc;
+                    anim__cubic_subcurve(c, u0, u1, &sc);
+                    out[oc++] = sc;
+                }
+            }
+        }
+        (void)hm;
+        if (oc > sub_start && os < max_subs)
+        {
+            out_subs[os++] = (SubpathMeta){
+                .cubic_offset = sub_start,
+                .cubic_count  = oc - sub_start,
+                .closed       = sm.closed && sub_full,
+            };
+        }
+    }
+    return os;
 }
 
 static void render_scene_to_hdr(AnimRenderer *r, AnimScene *scene, const AnimRenderOpts *opts, Image hdr_target)

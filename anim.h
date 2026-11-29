@@ -91,11 +91,156 @@ typedef struct AnimCubic {
 
 /* --------------------------------------------------------- colors & easing */
 
+/*
+ * Color pipeline contract
+ * -----------------------
+ * AnimColor is always straight-alpha *linear-light* RGBA.  `anim_hex()`
+ * decodes sRGB bytes to linear, and the renderer composites in linear light
+ * before tone mapping and a single sRGB encode.  The helpers below make the
+ * other stages explicit so callers never accidentally double-encode:
+ *
+ *   anim_srgb_to_linear / anim_linear_to_srgb_color
+ *       transfer-function conversion only (alpha is untouched).
+ *   anim_color_lerp_space
+ *       ANIM_COLOR_SPACE_LINEAR: componentwise linear interpolation.
+ *       ANIM_COLOR_SPACE_SRGB:   interpolate encoded sRGB values, then decode.
+ *       ANIM_COLOR_SPACE_OKLAB:  perceptual interpolation (native default).
+ *   anim_color_alpha_over
+ *       straight-alpha source-over; ANIM_COMPOSITE_LINEAR is physically
+ *       correct, ANIM_COMPOSITE_SRGB reproduces legacy/sRGB compositing.
+ *
+ * Native animation interpolation defaults to Oklab for backward
+ * compatibility; set it per scene with anim_scene_set_color_interp_space().
+ */
+/*
+ * Composable reveal operators.  A reveal describes *which* geometry is
+ * visible; it never owns appearance.  Layers compose on one mobject and are
+ * evaluated from the timeline's normalized progress, so the same description
+ * can be applied to any shape and is deterministic under seeking.
+ *
+ * Built-ins are deliberately split by cost:
+ *   PATH / FILL_FADE / GROW       CPU state only; no shader work.
+ *   RADIAL / ELLIPTICAL / WIPE    one screen-space GPU mask per shape.
+ *   DISTANCE / WAVEFRONT / NOISE  GPU mask variants (approximate SDF/noise).
+ *   VORONOI                       multi-seed expansion on a jittered grid;
+ *                                 deterministic for a given `seed`.
+ *   CUSTOM                        CPU callback, evaluated as a stroke/path
+ *                                 mask in the renderer (not a GPU shader).
+ */
+typedef enum AnimRevealKind {
+    ANIM_REVEAL_KIND_NONE = 0,
+    ANIM_REVEAL_KIND_PATH,
+    ANIM_REVEAL_KIND_FILL_FADE,
+    ANIM_REVEAL_KIND_GROW,
+    ANIM_REVEAL_KIND_RADIAL,
+    ANIM_REVEAL_KIND_ELLIPTICAL,
+    ANIM_REVEAL_KIND_WIPE,
+    ANIM_REVEAL_KIND_DISTANCE,
+    ANIM_REVEAL_KIND_WAVEFRONT,
+    ANIM_REVEAL_KIND_NOISE,
+    ANIM_REVEAL_KIND_VORONOI,   /* multi-seed cells growing together  */
+    ANIM_REVEAL_KIND_CUSTOM
+} AnimRevealKind;
+
+#define ANIM_REVEAL_CHANNEL_STROKE 0x1u
+#define ANIM_REVEAL_CHANNEL_FILL   0x2u
+#define ANIM_REVEAL_CHANNEL_BOTH   (ANIM_REVEAL_CHANNEL_STROKE | ANIM_REVEAL_CHANNEL_FILL)
+
+#define ANIM_REVEAL_CAP_CPU 0x1u
+#define ANIM_REVEAL_CAP_GPU 0x2u
+
+#define ANIM_MAX_REVEAL_LAYERS 3
+
+typedef struct AnimRevealContext {
+    float    progress;      /* normalized [0,1] local layer progress          */
+    AnimVec3 position;      /* sample position in the mobject's local space   */
+    AnimVec3 origin;        /* reveal origin (local space)                    */
+    float    distance;      /* distance from origin / wavefront radius        */
+    float    path_position; /* normalized arc-length position of the sample   */
+    AnimVec3 tangent;       /* unit tangent at the sample                     */
+} AnimRevealContext;
+
+typedef float (*AnimCustomRevealFn)(const AnimRevealContext *context, void *user_data);
+
+typedef struct AnimReveal {
+    AnimRevealKind       kind;
+    uint8_t              layer;      /* 0..ANIM_MAX_REVEAL_LAYERS-1          */
+    uint8_t              channels;   /* ANIM_REVEAL_CHANNEL_* bitmask        */
+    uint16_t             flags;      /* PATH bit0 = contour-by-contour reveal;
+                                        other kinds: operator-specific      */
+    AnimVec3             origin;     /* local-space origin/anchor            */
+    AnimVec3             direction;  /* wipe direction (normalized by user)  */
+    float                softness;   /* edge width in normalized bbox units  */
+    float                speed;      /* curvature/wavefront speed multiplier */
+    float                angle;      /* elliptical rotation / wipe angle     */
+    float                start;      /* layer start, normalized play progress*/
+    float                end;        /* layer end, normalized play progress  */
+    float                progress;   /* evaluated layer progress [0,1]        */
+    uint32_t             seed;
+    uint32_t             capabilities; /* ANIM_REVEAL_CAP_* (report only)    */
+    AnimCustomRevealFn   custom;
+    void                *user;
+} AnimReveal;
+
+AnimReveal anim_reveal_default(AnimRevealKind kind);
+
+/* Layer composition: every layer contributes a visibility mask for the
+ * channels it names; a channel's visibility is the maximum over the layers
+ * that address it (union of revealed area, order independent).  A channel no
+ * layer addresses settles to its authored appearance over the final 15%.
+ * See docs/REVEALS.md for the fill rules (partial closed contours close through
+ * their pivot; open contours only fill when complete; a stroke-only path layer
+ * next to a fill layer switches to a shader arc-length stroke mask so the fill
+ * is not clipped by the pen). */
+
+/* Operator registry (global, immutable during evaluation).  Registered
+ * callbacks run on the CPU and are reported as ANIM_REVEAL_CAP_CPU. */
+uint32_t   anim_reveal_register_operator(const char *name, AnimCustomRevealFn fn,
+                                         void *user, uint32_t capabilities);
+bool       anim_reveal_unregister_operator(uint32_t id);
+AnimReveal anim_reveal_from_operator(const char *name);
+
+/*
+ * Color pipeline contract
+ * -----------------------
+ * AnimColor is always straight-alpha *linear-light* RGBA.  `anim_hex()`
+ * decodes sRGB bytes to linear, and the renderer composites in linear light
+ * before tone mapping and a single sRGB encode.  The helpers below make the
+ * other stages explicit so callers never accidentally double-encode:
+ *
+ *   anim_srgb_to_linear / anim_linear_to_srgb_color
+ *       transfer-function conversion only (alpha is untouched).
+ *   anim_color_lerp_space
+ *       ANIM_COLOR_SPACE_LINEAR: componentwise linear interpolation.
+ *       ANIM_COLOR_SPACE_SRGB:   interpolate encoded sRGB values, then decode.
+ *       ANIM_COLOR_SPACE_OKLAB:  perceptual interpolation (native default).
+ *   anim_color_alpha_over
+ *       straight-alpha source-over; ANIM_COMPOSITE_LINEAR is physically
+ *       correct, ANIM_COMPOSITE_SRGB reproduces legacy/sRGB compositing.
+ *
+ * Native animation interpolation defaults to Oklab for backward
+ * compatibility; set it per scene with anim_scene_set_color_interp_space().
+ */
+typedef enum AnimColorSpace {
+    ANIM_COLOR_SPACE_SRGB = 0,
+    ANIM_COLOR_SPACE_LINEAR = 1,
+    ANIM_COLOR_SPACE_OKLAB = 2
+} AnimColorSpace;
+
+typedef enum AnimCompositeSpace {
+    ANIM_COMPOSITE_LINEAR = 0,
+    ANIM_COMPOSITE_SRGB = 1
+} AnimCompositeSpace;
+
 AnimColor anim_rgba(float r, float g, float b, float a);
 AnimColor anim_srgb_to_linear(float r, float g, float b, float a);
+AnimColor anim_linear_to_srgb_color(AnimColor linear);
 AnimColor anim_hex(uint32_t rgb_hex);
 AnimColor anim_hex_a(uint32_t rgb_hex, float alpha);
 AnimColor anim_color_lerp_oklab(AnimColor a, AnimColor b, float t);
+AnimColor anim_color_lerp_space(AnimColor a, AnimColor b, float t, AnimColorSpace space);
+AnimColor anim_color_alpha_over(AnimColor src, AnimColor dst, AnimCompositeSpace space);
+float     anim_color_luminance(AnimColor linear);
 
 #define ANIM_BG_3B1B  anim_hex(0x0F111A)
 #define ANIM_BLACK    anim_hex(0x000000)
@@ -127,6 +272,35 @@ AnimColor anim_color_lerp_oklab(AnimColor a, AnimColor b, float t);
 #define ANIM_PURPLE   anim_hex(0x9A72AC)
 #define ANIM_PINK     anim_hex(0xD147BD)
 
+/*
+ * Easing semantics (all functions clamp t to [0, 1] unless stated otherwise).
+ * s = t*t*t*(10 + t*(-15 + 6*t)) is smootherstep: 6t^5 - 15t^4 + 10t^3.
+ *
+ *   ANIM_RATE_LINEAR              f(t) = t
+ *   ANIM_RATE_SMOOTH              f(t) = smootherstep(t)  (native mu_anim, v1)
+ *   ANIM_RATE_SMOOTHERSTEP        identical to ANIM_RATE_SMOOTH (explicit name)
+ *   ANIM_RATE_SIGMOID             Manim-compatible smooth(t):
+ *                                 e = sigmoid(-k/2), k = 10
+ *                                 f(t) = clamp((sigmoid(k*(t-0.5)) - e)/(1-2e), 0, 1)
+ *   ANIM_RATE_DOUBLE_SMOOTH       two smootherstep halves, C2 at the seam
+ *   ANIM_RATE_RUSH_INTO           f(t) = 2*S(t/2)
+ *   ANIM_RATE_RUSH_FROM           f(t) = 2*S((t+1)/2) - 1
+ *   ANIM_RATE_THERE_AND_BACK      S(2t) out, S(2(1-t)) back (peaks at 1)
+ *   ANIM_RATE_THERE_AND_BACK_PAUSE  ramp to 1 over [0,1/3], hold, ramp down
+ *   ANIM_RATE_WIGGLE              S-triangle envelope * sin(4*pi*t); signed,
+ *                                 so callers that need a positive amount use
+ *                                 fabs(); overshoot is intentional.
+ *   ANIM_RATE_LINGERING           S(t/0.8) then hold 1 for the last 20%
+ *   ANIM_RATE_RUNNING_START       native: ease-in-out-back (with overshoot)
+ *   ANIM_RATE_EASE_OUT_BACK       standard back-out, c1 = 1.70158
+ *   ANIM_RATE_EASE_IN_OUT_BACK    standard back-in-out, c2 = c1*1.525;
+ *                                 intentionally overshoots below 0 / above 1
+ *   ANIM_RATE_EASE_IN_OUT_CUBIC   piecewise cubic in/out
+ *   ANIM_RATE_SPRING              damped spring with a clean terminal blend
+ *
+ * Endpoints are exact for every kind (0 -> 0, 1 -> 1) except the signed
+ * wiggle, which is 0 at both endpoints too but oscillates in between.
+ */
 typedef enum AnimRateKind {
     ANIM_RATE_LINEAR = 0,
     ANIM_RATE_SMOOTH = 1,
@@ -140,12 +314,31 @@ typedef enum AnimRateKind {
     ANIM_RATE_RUNNING_START = 9,
     ANIM_RATE_EASE_OUT_BACK = 10,
     ANIM_RATE_EASE_IN_OUT_CUBIC = 11,
-    ANIM_RATE_SPRING = 12
+    ANIM_RATE_SPRING = 12,
+    /* v1.1 additions: appended so existing serialized enum values stay stable. */
+    ANIM_RATE_SIGMOID = 13,
+    ANIM_RATE_SMOOTHERSTEP = 14,
+    ANIM_RATE_EASE_IN_OUT_BACK = 15
 } AnimRateKind;
+
+#define ANIM_RATE_MANIM_SMOOTH ANIM_RATE_SIGMOID
+
+/*
+ * Rate profiles make compatibility explicit instead of silently rewriting a
+ * native curve. ANIM_EASE_PROFILE_NATIVE is the historical mu_anim v1
+ * behaviour; ANIM_EASE_PROFILE_MANIM maps `smooth` to the sigmoid curve and
+ * leaves every other kind unchanged. Use anim_rate_eval_profile() at call
+ * sites that opt into Manim compatibility.
+ */
+typedef enum AnimEaseProfile {
+    ANIM_EASE_PROFILE_NATIVE = 0,
+    ANIM_EASE_PROFILE_MANIM = 1
+} AnimEaseProfile;
 
 typedef float (*AnimRateFn)(float t, void *user);
 
 float anim_rate_eval(AnimRateKind kind, float t);
+float anim_rate_eval_profile(AnimEaseProfile profile, AnimRateKind kind, float t);
 float anim_rate_eval_spring(float t, float damping, float freq);
 
 /* Thread-local / global diagnostic string for production error inspection. */
@@ -233,6 +426,9 @@ uint32_t anim_scene_viewport_count(const AnimScene *scene);
 
 void       anim_scene_set_bg(AnimScene *scene, AnimColor top, AnimColor bottom);
 void       anim_scene_set_cache_dir(AnimScene *scene, const char *dir_path);
+void       anim_scene_set_color_interp_space(AnimScene *scene, AnimColorSpace space);
+AnimColorSpace anim_scene_color_interp_space(const AnimScene *scene);
+void       anim_set_reveal_layers(AnimScene *scene, AnimId id, const AnimReveal *layers, uint32_t count);
 
 typedef enum AnimLightKind {
     ANIM_LIGHT_DIRECTIONAL = 0,
@@ -316,6 +512,7 @@ void anim_set_fixed_in_frame(AnimScene *scene, AnimId id, bool fixed_in_frame, b
 void anim_set_trim(AnimScene *scene, AnimId id, float start, float end, bool recursive);
 void anim_set_visible(AnimScene *scene, AnimId id, bool visible, bool recursive);
 void anim_set_cap_join(AnimScene *scene, AnimId id, AnimCapStyle cap, AnimJoinStyle join, bool recursive);
+bool anim_get_cap_join(const AnimScene *scene, AnimId id, AnimCapStyle *out_cap, AnimJoinStyle *out_join);
 void anim_set_fill_rule(AnimScene *scene, AnimId id, AnimFillRule rule, bool recursive);
 void anim_set_tag(AnimScene *scene, AnimId id, const char *tag);
 
@@ -566,9 +763,20 @@ AnimTrackerId anim_tracker_create(AnimScene *scene, float initial_value);
 float         anim_tracker_get(const AnimScene *scene, AnimTrackerId id);
 void          anim_tracker_set(AnimScene *scene, AnimTrackerId id, float value);
 
+typedef enum AnimUpdaterMode {
+    ANIM_UPDATER_TIME_DERIVED = 0, /* pure function of the requested timeline time */
+    ANIM_UPDATER_SIMULATION   = 1  /* stateful; receives fixed deterministic dt */
+} AnimUpdaterMode;
+
 void anim_add_updater(AnimScene *scene, AnimId target, AnimUpdaterFn fn, void *user,
                       const AnimId *dep_mobs, uint32_t dep_mob_count,
                       const AnimTrackerId *dep_trackers, uint32_t dep_tracker_count);
+void anim_add_updater_ex(AnimScene *scene, AnimId target, AnimUpdaterFn fn, void *user,
+                         const AnimId *dep_mobs, uint32_t dep_mob_count,
+                         const AnimTrackerId *dep_trackers, uint32_t dep_tracker_count,
+                         AnimUpdaterMode mode);
+void anim_scene_set_fixed_step(AnimScene *scene, float step_sec);
+float anim_scene_fixed_step(const AnimScene *scene);
 void anim_clear_updaters(AnimScene *scene, AnimId target);
 void anim_eval_updaters(AnimScene *scene, float dt);
 void anim_scene_step_updaters(AnimScene *scene, float total_dt, float max_substep);
@@ -649,8 +857,39 @@ typedef enum AnimKind {
     ANIM_KIND_COUNTERCLOCKWISE_TRANSFORM,
     ANIM_KIND_PHASE_FLOW,
     ANIM_KIND_BLINK,
-    ANIM_KIND_CUSTOM
+    ANIM_KIND_CUSTOM,
+    /* v1.1 granular reveal operations, appended to keep old values stable. */
+    ANIM_KIND_DRAW_STROKE,
+    ANIM_KIND_DRAW_FILL,
+    ANIM_KIND_DRAW_STROKE_AND_FILL,
+    ANIM_KIND_FILL_FADE,
+    ANIM_KIND_REVEAL_LAYERS
 } AnimKind;
+
+/*
+ * Reveal semantics. Geometry is trimmed by trim_end (the renderer fills the
+ * surviving sub-path), so all five operations are expressible without extra
+ * per-shape state:
+ *
+ *   DRAW_STROKE           stroke trims; fill stays transparent and fades in
+ *                         over the final 15% (no fill pop).
+ *   DRAW_FILL             geometry trims; stroke stays transparent until the
+ *                         path is fully revealed, then both settle.
+ *   DRAW_STROKE_AND_FILL  geometry trims, revealing stroke and fill together.
+ *   FILL_FADE             geometry is static; only fill alpha ramps in.
+ *   BORDER_THEN_FILL      stroke trims to completion over the first 55%; fill
+ *                         then fades in over the remaining 45%.
+ *
+ * CREATE = DRAW_STROKE (native v1), WRITE = stroke reveal + earlier fill
+ * fade-in, and DRAW_BORDER_THEN_FILL = BORDER_THEN_FILL.
+ */
+typedef enum AnimRevealMode {
+    ANIM_REVEAL_DRAW_STROKE = 0,
+    ANIM_REVEAL_DRAW_FILL = 1,
+    ANIM_REVEAL_DRAW_STROKE_AND_FILL = 2,
+    ANIM_REVEAL_FILL_FADE = 3,
+    ANIM_REVEAL_BORDER_THEN_FILL = 4
+} AnimRevealMode;
 
 typedef struct AnimSpec {
     AnimKind      kind;
@@ -671,6 +910,8 @@ typedef struct AnimSpec {
     void         *fn_ptr;       /* AnimWarpFn / AnimHomotopyFn / AnimCustomAnimFn */
     void         *fn_user;
     float         mat[16];      /* column-major 4x4 matrix for ApplyMatrix    */
+    AnimReveal    reveals[ANIM_MAX_REVEAL_LAYERS];
+    uint8_t       reveal_count;
 } AnimSpec;
 
 AnimSpec anim_spec_with_rate(AnimSpec sp, AnimRateKind rate);
@@ -681,6 +922,11 @@ AnimSpec anim_anim_create(AnimId target);
 AnimSpec anim_anim_uncreate(AnimId target);
 AnimSpec anim_anim_write(AnimId target);
 AnimSpec anim_anim_draw_border_then_fill(AnimId target);
+AnimSpec anim_anim_draw_stroke(AnimId target);
+AnimSpec anim_anim_draw_fill(AnimId target);
+AnimSpec anim_anim_draw_stroke_and_fill(AnimId target);
+AnimSpec anim_anim_fill_fade(AnimId target);
+AnimSpec anim_anim_reveal(AnimId target, AnimRevealMode mode);
 AnimSpec anim_anim_fade_in(AnimId target, AnimVec3 shift, float scale);
 AnimSpec anim_anim_fade_out(AnimId target, AnimVec3 shift, float scale);
 AnimSpec anim_anim_grow_from_center(AnimId target);
@@ -752,6 +998,9 @@ AnimSpec anim_anim_counterclockwise_transform(AnimId src, AnimId dst, float path
 AnimSpec anim_anim_phase_flow(AnimId target, AnimFieldFn fn, float virtual_time, void *user);
 AnimSpec anim_anim_blink(AnimId target, uint32_t blinks);
 AnimSpec anim_anim_custom(AnimId target, AnimCustomAnimFn fn, void *user);
+AnimSpec anim_anim_reveal_kind(AnimId target, AnimRevealKind kind);
+AnimSpec anim_anim_reveal_op(AnimId target, const AnimReveal *reveal);
+AnimSpec anim_anim_reveal_layers(AnimId target, const AnimReveal *layers, uint32_t count);
 
 /* --------------------------------- Physics & Computer Science Toolkit */
 
@@ -840,7 +1089,11 @@ typedef enum AnimToneMapKind {
     ANIM_TONEMAP_NEUTRAL   = 5,
     ANIM_TONEMAP_UCHIMURA  = 6,
     ANIM_TONEMAP_ACES_FULL = 7, /* Stephen Hill full ACES RRT+ODT fit */
-    ANIM_TONEMAP_NONE      = 8  /* pass-through; saturate() at sRGB encode only */
+    ANIM_TONEMAP_NONE      = 8, /* pass-through; saturate() at sRGB encode only */
+    ANIM_TONEMAP_LITERAL   = 9  /* display-referred: no exposure, bloom, tone
+                                   curve, saturation or vignette; only the final
+                                   linear->sRGB encode, so anim_hex() brand/UI
+                                   colors round-trip exactly. */
 } AnimToneMapKind;
 
 typedef struct AnimRenderOpts {

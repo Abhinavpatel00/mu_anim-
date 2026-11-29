@@ -32,6 +32,40 @@
   - **Temporal motion blur** (`--blur N` sub-frame HDR accumulation via `fs_accum_blit`), 4-mip Karis-averaged HDR bloom, selectable **Soft / ACES / AgX / Reinhard / Hable / Neutral / Uchimura / ACES-full / None** tone mapping (`AnimRenderOpts.tonemap`, or `scene { tonemap: <name> }` in `.anim` scripts; default `agx`), radial **chromatic aberration** (`aberration_px`), **film grain** (`grain_amount`), **GPU Picture-in-Picture Zoomed Camera Inset** (`AnimRenderOpts.zoom_inset_enable` or timeline `anim_anim_zoom_inset_to`), resolution presets (`--preset 720p|1080p|4k|vertical|square`), and transparent alpha PNG export (`--alpha 1`).
   - Interactive GLFW/Vulkan live preview (`Space` play/pause, `Left`/`Right` scrub, mouse drag on scrub bar, right/middle-drag 3D orbit, scroll wheel zoom, `C` camera reset, `B` bloom, `H` HUD, `F2` screenshot, `Home`/`End`, `1`/`2`/`4` speed) and triple-buffered async `ffmpeg` MP4 + WAV audio muxing.
 
+## Composable Reveals (create is one operation among many)
+
+Reveals are first-class values: *geometry ⊕ reveal ⊕ appearance ⊕ timeline*.
+`create()` is no longer a bag of special cases — it is one layer in a system
+whose layers compose per channel and evaluate deterministically at any time.
+
+```anim
+fn ink(speed, softness) {
+    return compose(reveal_path(channels: "stroke"),
+                   reveal_wavefront(origin: (0, 0), channels: "fill",
+                                    speed: speed, softness: softness))
+}
+
+outline = compose(reveal_path(channels: "stroke", end: 0.55),
+                  reveal_fade(channels: "fill", start: 0.55))
+
+play(2s) { apply_effect(ink(1.2, 0.06), circle(1.0), square(1.4)) }
+play(2s) { apply_effect(outline, circle(1.0)) }
+```
+
+Built-ins: arc-length path reveal (with contour-by-contour mode), outline-then-
+fill, draw-and-fade, grow, radial, elliptical, directional wipe, distance-field,
+wavefront, noise dissolve, plus host-registered CPU operators
+(`anim_reveal_register_operator`). See [`docs/REVEALS.md`](docs/REVEALS.md) for
+semantics, fill rules (pivot wedge instead of a chord cut), the C callback
+contract, cost model, and `tools/verify_reveals.py` (frame-level no-pop checks).
+Gallery: `examples/reveal_gallery.anim`.
+
+```bash
+./anim_dsl examples/reveal_gallery.anim --video reveal_gallery.mp4
+make anim_dsl && tools/verify_reveals.py examples/reveal_gallery.anim \
+    --rows 6 --cols 3 --row-duration 2.2 --scan-row 0 --scan-fps 30
+```
+
 ## Building, Installing & Linking as a Library
 
 ```bash
@@ -107,5 +141,3 @@ Shaders are resolved automatically from `$MU_ANIM_SHADER_DIR`, `./shaders/`, or 
 ## Recompiling Shaders (Optional)
 
 All 11 precompiled SPIR-V binaries live in `shaders/anim.*.spv`. If `shaders/anim.slang` is edited, run `make shaders` (requires `slangc` on `PATH`).
-# mu_anim
-# mu_anim

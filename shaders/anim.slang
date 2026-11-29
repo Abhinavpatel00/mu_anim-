@@ -6,10 +6,10 @@
  *  Viewport has negative height (vk.c), so clip +Y is up and pixel (0,0) is
  *  the top-left corner: SV_Position.xy gives pixel centers (x + 0.5, y + 0.5).
  * ==========================================================================*/
-#include "../third_party/mu_new/external/mu_lib/mu/shaders/common.slang"
-#include "../third_party/mu_new/external/mu_lib/mu/shaders/dispatch.slang"
-#include "../third_party/mu_new/external/mu_lib/mu/shaders/post.slang"
-#include "../third_party/mu_new/external/mu_lib/mu/shaders/format.slang"
+#include "../third_party/mugfx/desktop/external/mu_lib/mu/shaders/common.slang"
+#include "../third_party/mugfx/desktop/external/mu_lib/mu/shaders/dispatch.slang"
+#include "../third_party/mugfx/desktop/external/mu_lib/mu/shaders/post.slang"
+#include "../third_party/mugfx/desktop/external/mu_lib/mu/shaders/format.slang"
 
 [[vk::binding(0, 0)]] Texture2D         g_textures[];
 [[vk::binding(1, 0)]] SamplerState      g_samplers[];
@@ -22,7 +22,7 @@ struct AnimBand
     uint4  meta;   /* x = seg_offset, y = seg_count, z = shape_idx, w = flags */
 };
 
-/* 160 bytes: per-VMobject linear HDR style, gradients, dashes, and clip box. */
+/* 256 bytes: per-VMobject linear HDR style, gradients, dashes, clip, reveal. */
 struct AnimShape
 {
     float4 fill_color;   /* linear RGBA stop 0                                */
@@ -35,7 +35,99 @@ struct AnimShape
     float4 clip_box;     /* xy = clip_min_px, zw = clip_max_px                */
     float4 sheen_color;  /* optional sheen tint RGBA (a <= 0 => default white)*/
     float4 extra;        /* x = grad_idx+1, y = shape_z_ndc, zw = reserved    */
+    float4 reveal_origin;/* xy = origin_px, z = radius_px, w = angle_rad     */
+    float4 reveal_params;/* x = kind, y = progress, z = soft_px, w = aspect  */
+    float4 reveal_extra; /* x = channel flags, y = seed, zw = reserved        */
+    float4 reveal2_origin;/* second region mask (kind 0 = unused)             */
+    float4 reveal2_params;
+    float4 reveal2_extra;
+    float4 trim_params;  /* x = stroke trim start, y = end (0..1 of arc_len),
+                            z = total stroke arc px (>0 enables the mask)  */
 };
+
+/* -1 = layer does not address this channel (or is unused) -> not a mask. */
+float eval_reveal_mask_slot(float4 origin, float4 params, float4 extra,
+                            float2 pos, bool is_stroke)
+{
+    int   kind = int(params.x + 0.5);
+    uint  flags = uint(extra.x + 0.5);
+    float prog  = saturate(params.y);
+    float soft  = max(params.z, 0.5);
+    float radius = max(origin.z, 1.0);
+    float2 rel  = pos - origin.xy;
+
+    if (kind <= 0 || kind == 11)
+        return -1.0; /* none, or a CPU custom layer already resolved */
+    if (flags != 0u)
+    {
+        uint need = is_stroke ? 1u : 2u;
+        if ((flags & need) == 0u)
+            return -1.0;
+    }
+
+    if (kind == 6) /* directional wipe: everything the edge already passed */
+    {
+        float2 dir = float2(cos(origin.w), sin(origin.w));
+        float  s   = dot(rel, dir);
+        float  edge = lerp(-radius, radius, prog);
+        return 1.0 - smoothstep(edge - soft, edge + soft, s);
+    }
+    if (kind == 9) /* deterministic noise threshold */
+    {
+        float2 cell = floor((pos + extra.y) / max(soft * 2.0, 2.0));
+        float  n    = reveal_hash(cell);
+        return 1.0 - smoothstep(prog - soft * 0.05, prog + soft * 0.05, n);
+    }
+    if (kind == 8) /* wavefront: disk with a deterministic angular ripple */
+    {
+        float a = atan2(rel.y, rel.x);
+        float dist = length(rel) + sin(a * 5.0 + extra.y * 0.017) * soft * 0.5 * prog;
+        float edge = prog * radius;
+        return 1.0 - smoothstep(edge - soft, edge + soft, dist);
+    }
+    if (kind == 10) /* multi-seed / Voronoi expansion on a jittered grid */
+    {
+        float  cell = max(radius * max(params.w, 0.1) * 0.5, 12.0);
+        float2 q    = (pos - origin.xy) / cell;
+        float2 g    = floor(q);
+        float2 f    = q - g;
+        float  md   = 1e18;
+        float2 fid  = float2(0.0, 0.0);
+        for (int j = -1; j <= 1; ++j)
+        {
+            for (int i = -1; i <= 1; ++i)
+            {
+                float2 c  = g + float2(i, j);
+                float2 o  = float2(reveal_hash(c + extra.y),
+                                   reveal_hash(c + extra.y + 19.19));
+                float2 rp = float2(i, j) + o - f;
+                float  d  = dot(rp, rp);
+                if (d < md)
+                {
+                    md  = d;
+                    fid = c + o;
+                }
+            }
+        }
+        float dist = sqrt(md) * cell;
+        /* Each cell starts a little early or late, so neighbouring seeds do
+           not reveal as one perfect ring. */
+        float bias = reveal_hash(fid) * 0.22 * radius;
+        float edge = prog * radius * 1.12 - bias;
+        return 1.0 - smoothstep(edge - soft, edge + soft, dist);
+    }
+
+    /* radial / elliptical / distance */
+    float ang = origin.w;
+    float ca = cos(-ang), sa = sin(-ang);
+    float2 q = float2(rel.x * ca - rel.y * sa, rel.x * sa + rel.y * ca);
+    float aspect = max(params.w, 0.01);
+    q.x /= aspect;
+    {
+        float edge = prog * radius;
+        return 1.0 - smoothstep(edge - soft, edge + soft, length(q));
+    }
+}
 
 /* 144 bytes: optional multi-stop (up to 8) linear/radial gradient */
 struct AnimGrad
@@ -462,6 +554,26 @@ struct BandDepthOut
     float  depth : SV_Depth;
 };
 
+float reveal_hash(float2 p)
+{
+    return frac(sin(dot(p, float2(127.1, 311.7))) * 43758.5453);
+}
+
+/* Screen-space reveal mask shared by fill and stroke.  Path/fade/grow layers
+ * are resolved on the CPU before bands are built; this only handles the
+ * region operators (radial, elliptical, wipe, distance, wavefront, noise).
+ * Up to two region layers compose by union (max) per channel, matching the
+ * CPU layer composition: reveal happens where any layer reveals it. */
+float eval_reveal_mask(AnimShape sh, float2 pos, bool is_stroke)
+{
+    float m0 = eval_reveal_mask_slot(sh.reveal_origin, sh.reveal_params, sh.reveal_extra, pos, is_stroke);
+    float m1 = eval_reveal_mask_slot(sh.reveal2_origin, sh.reveal2_params, sh.reveal2_extra, pos, is_stroke);
+
+    if (m0 < 0.0 && m1 < 0.0)
+        return 1.0; /* no region layer addresses this channel */
+    return max(max(m0, 0.0), max(m1, 0.0));
+}
+
 float4 eval_band_impl(BandVaryings i, out float out_depth, out bool ok)
 {
     AnimBand  b         = push.bands[i.band_idx];
@@ -471,8 +583,15 @@ float4 eval_band_impl(BandVaryings i, out float out_depth, out bool ok)
     uint      seg_count = b.meta.y;
     bool      is_stroke = (b.meta.w & 1u) != 0u;
     float     glow_mult = 1.0 + shape.style.x * 2.5;
+    float     reveal    = eval_reveal_mask(shape, pos, is_stroke);
     out_depth           = shape.extra.y;
     ok                  = true;
+
+    if (reveal <= 0.0005)
+    {
+        ok = false;
+        return float4(0.0, 0.0, 0.0, 0.0);
+    }
 
     /* GPU clip box */
     if (pos.x < shape.clip_box.x || pos.x > shape.clip_box.z ||
@@ -539,7 +658,7 @@ float4 eval_band_impl(BandVaryings i, out float out_depth, out bool ok)
         {
             float4 col = eval_fill_gradient(pos, shape);
             col.rgb    = apply_sheen(col.rgb, pos, shape) * glow_mult;
-            float a    = col.a * cov;
+            float a    = col.a * cov * reveal;
             return float4(col.rgb * a, a);
         }
 
@@ -604,6 +723,17 @@ float4 eval_band_impl(BandVaryings i, out float out_depth, out bool ok)
             }
 
             float cov = saturate(half_w + 0.5 - dist);
+            /* Arc-length stroke reveal used by split effects (draw the stroke
+               while the fill spans the whole geometry): the cut follows
+               travelled distance, not Bezier parameter. */
+            if (shape.trim_params.z > 0.0 && cov > 0.0005)
+            {
+                float s_cut = lerp(s.arc_len.x, s.arc_len.y, t);
+                float lo = shape.trim_params.x * shape.trim_params.z;
+                float hi = shape.trim_params.y * shape.trim_params.z;
+                cov *= smoothstep(lo - 0.75, lo + 0.75, s_cut);
+                cov *= 1.0 - smoothstep(hi - 0.75, hi + 0.75, s_cut);
+            }
             if (has_dash && cov > 0.0005)
             {
                 float period = dash_len + gap_len;
@@ -630,7 +760,7 @@ float4 eval_band_impl(BandVaryings i, out float out_depth, out bool ok)
         }
 
         best_col.rgb = apply_sheen(best_col.rgb, pos, shape) * glow_mult;
-        float a      = best_col.a * best_cov;
+        float a      = best_col.a * best_cov * reveal;
         out_depth    = saturate(best_z - 0.0004);
         return float4(best_col.rgb * a, a);
     }
@@ -730,6 +860,11 @@ float4 fs_composite(ScreenVaryings i) : SV_Target0
     SamplerState lin = g_samplers[NonUniformResourceIndex(post_push.linear_sampler)];
     float4       hdr = g_textures[NonUniformResourceIndex(post_push.color_map)].SampleLevel(lin, i.uv, 0.0);
     float3       blm = g_textures[NonUniformResourceIndex(post_push.bloom_map)].SampleLevel(lin, i.uv, 0.0).rgb;
+    int          tm_mode = int(post_push.fx.z + 0.5);
+    bool         literal = (tm_mode == 9); /* display-referred, identity grade */
+
+    if (literal)
+        blm = float3(0.0, 0.0, 0.0);
 
     if (post_push.dof.x > 0.01 && post_push.depth_map != 0u)
     {
@@ -766,10 +901,14 @@ float4 fs_composite(ScreenVaryings i) : SV_Target0
 
     float  out_a = (post_push.bloom.z > 0.5) ? saturate(hdr.a) : 1.0;
     float3 base  = (post_push.bloom.z > 0.5 && out_a > 1e-4) ? (hdr.rgb / out_a) : hdr.rgb;
-    float3 rgb   = base * post_push.grade.x + blm * post_push.grade.y;
+    float3 rgb   = literal ? base : (base * post_push.grade.x + blm * post_push.grade.y);
 
-    int tm_mode = int(post_push.fx.z + 0.5);
-    if (tm_mode == 1)
+    if (literal)
+    {
+        /* No tone curve, exposure, saturation or vignette.  anim_hex()
+           decodes sRGB->linear and this single encode round-trips it exactly. */
+    }
+    else if (tm_mode == 1)
     {
         rgb = tonemap_aces(rgb);
     }
@@ -808,11 +947,14 @@ float4 fs_composite(ScreenVaryings i) : SV_Target0
             rgb *= (1.0 + (peak - 1.0) / (1.0 + (peak - 1.0))) / peak;
     }
 
-    rgb = mu_saturation(rgb, post_push.grade.z);
-    if (post_push.grade.w > 0.0)
-        rgb = mu_vignette(rgb, i.uv, post_push.grade.w, 0.65);
+    if (!literal)
+    {
+        rgb = mu_saturation(rgb, post_push.grade.z);
+        if (post_push.grade.w > 0.0)
+            rgb = mu_vignette(rgb, i.uv, post_push.grade.w, 0.65);
+    }
 
-    rgb = mu_linear_to_srgb(saturate(rgb));
+    rgb = mu_linear_to_srgb(saturate(literal ? base : rgb));
     rgb = mu_dither_ign(rgb, i.clip.xy, (0.5 / 255.0) + post_push.fx.y);
 
     /* Interactive scrub HUD bar at bottom when enabled */

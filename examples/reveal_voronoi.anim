@@ -1,0 +1,40 @@
+// Advanced reveal operators — Voronoi multi-seed growth and curvature-aware pen.
+//
+// Left/middle: `reveal_voronoi` expands from a jittered grid of seeds, so many
+// cells grow at once instead of one ring; `speed` scales the cell size and
+// `seed` fixes the pattern (deterministic under seeking).
+// Right: `reveal_path(curvature: ...)` slows the pen where |k| is large
+// (v(s) = v0 / (1 + lambda |k(s)|)) on an S-curve with strong curvature.
+//
+// Verify with:
+//   tools/verify_reveals.py examples/reveal_voronoi.anim --rows 1 --cols 3 \
+//       --row-duration 2.4
+
+scene {
+    bg: #070A12,
+    tonemap: agx,
+    fps: 60,
+    blur: 2,
+    grain: 0.0
+}
+
+vor_small  = compose(reveal_voronoi(seed: 3, speed: 0.6, softness: 0.05, channels: "fill"),
+                     reveal_path(channels: "stroke", end: 0.3))
+vor_large  = compose(reveal_voronoi(seed: 9, speed: 2.4, softness: 0.06, channels: "fill"),
+                     reveal_path(channels: "stroke", end: 0.3))
+curve_eff  = reveal_path(channels: "stroke", curvature: 6.0)
+
+fn cap(txt, x, y) { return text(txt, 0.17).pos(x, y).color(#A8B4CC) }
+
+a = circle(1.05).pos(-3.9, 0).fill(#22D3EE, 0.92).stroke(#FFFFFFE6, 2.0)
+b = circle(1.05).pos(0.0, 0).fill(#F9E26B, 0.92).stroke(#FFFFFFE6, 2.0)
+c = bezier((-4.0, -0.75), (-2.3, 1.6), (3.3, -1.6), (5.0, 0.75)).pos(1.2, 0).stroke(#FB7185, 3.0)
+
+cap("voronoi: small cells", -3.9, -1.35)
+cap("voronoi: large cells", 0.0, -1.35)
+cap("curvature-aware pen (S-curve)", 3.4, -1.35)
+
+play(2.4s) { apply_effect(vor_small, a); apply_effect(vor_large, b); }
+play(2.4s) { apply_effect(curve_eff, c) }
+
+~0.3

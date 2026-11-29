@@ -1,0 +1,17 @@
+# Build outputs
+build/
+*.o
+*.d
+*.a
+mu_anim
+anim_dsl
+test_anim
+bench_snapshot
+*_demo
+
+# Generated media / caches
+*.mp4
+*.png
+*.gif
+.cache/
+__pycache__/
