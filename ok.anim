@@ -2,7 +2,41 @@ scene {
     bg: #000000 -> #030712,
     tonemap: aces,
     fps: 60,
-    blur: 2,
-    aberration: 0.15,
-    grain: 0.001
+    blur: 1
 }
+
+PI = 3.14159
+angle := 0.0       
+scale := 1.0       
+x := sin(angle)
+y := cos(angle)
+dot_on_circle = dot((tan(angle), tan(angle)), .1).fill(YELLOW).glow(64.0)
+trail = traced_path(dot_on_circle, YELLOW, 2.0, 120)
+radius_vec = arrow((0,0), (x, y)).color(RED).stroke(3).glow(0.3)
+ax = axes(x: -2..2:1, y: -2..2:1, size: (8, 8), ticks: true, grid: true).pos(0, 0)
+title = text("Unit Circle", 0.4).pos(0, 3.2).fill(WHITE).glow(0.2)
+angle_text = text("angle = ", 0.3).pos(-3, -2.5).fill(WHITE)
+angle_val = decimal(angle, 2).pos(-1.6, -2.5).fill(WHITE)
+play(1s) {
+    write(title)
+    create(ax)
+    grow(radius_vec)
+    grow(dot_on_circle)
+    fade_in(angle_text, angle_val)
+}
+play(4s, rate: smooth) {
+    angle -> 2 * PI
+    show(trail)
+}
+
+play(1s, rate: smooth) {
+    scale -> 2.0
+}
+
+// Reset
+play(1s, rate: smooth) {
+    scale -> 1.0
+    angle -> 0.0
+}
+
+~1.0

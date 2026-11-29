@@ -16,7 +16,8 @@ enum {
     SC_MAX_PARAMS   = 8,
     SC_MAX_ARGS     = 24,
     SC_MAX_SPECS    = 256,
-    SC_MAX_ERR      = 512
+    SC_MAX_ERR      = 512,
+    SC_MAX_LOOP_ITERS = 1000000
 };
 
 /* ------------------------------------------------------------------- lexer */
@@ -38,6 +39,11 @@ typedef enum TokKind {
     TOK_AND, TOK_OR,
     TOK_ASSIGN,     /* =  */
     TOK_REACT,      /* := */
+    TOK_PLUS_ASSIGN,   /* += */
+    TOK_MINUS_ASSIGN,  /* -= */
+    TOK_STAR_ASSIGN,   /* *= */
+    TOK_SLASH_ASSIGN,  /* /= */
+    TOK_PERCENT_ASSIGN,/* %= */
     TOK_ARROW,      /* -> */
     TOK_FAT_ARROW,  /* => */
     TOK_DOTDOT,     /* .. */
@@ -51,6 +57,7 @@ typedef enum TokKind {
     KW_SCENE,
     KW_PLAY, KW_LAGGED, KW_SEQUENCE, KW_AT, KW_WAIT,
     KW_FN, KW_RETURN, KW_FOR, KW_IN, KW_IF, KW_ELSE,
+    KW_BREAK, KW_CONTINUE,
     KW_TRUE, KW_FALSE, KW_DEFAULT, KW_NULL
 } TokKind;
 
@@ -122,11 +129,14 @@ struct Expr {
 typedef enum StmtKind {
     ST_EXPR = 0,
     ST_ASSIGN,
+    ST_COMPOUND_ASSIGN,
     ST_REACT,
     ST_SCENE,
     ST_BLOCK,
     ST_IF,
     ST_FOR_LIST,
+    ST_BREAK,
+    ST_CONTINUE,
     ST_FN,
     ST_RETURN,
     ST_PLAY,
@@ -140,6 +150,7 @@ struct Stmt {
     union {
         struct { Expr *expr; } expr;
         struct { const char *name; Expr *rhs; } assign;
+        struct { const char *name; TokKind op; Expr *rhs; } compound;
         struct { BagField *fields; uint32_t count; } scene;
         struct { Stmt **items; uint32_t count; } block;
         struct { Expr *cond; Stmt *then_b; Stmt *else_b; } ifs;
@@ -309,6 +320,9 @@ struct AnimScript {
     EnvScope       *cur_env;
     bool            returning;
     Val             ret_val;
+    uint32_t        loop_depth;
+    bool            breaking;
+    bool            continuing;
 
     /* Active timeline cue collector inside play/lagged/sequence/at */
     bool            in_play;
@@ -398,6 +412,8 @@ static TokKind keyword_or_ident(const char *s, size_t n)
     if (n == 6 && memcmp(s, "return", 6) == 0)   return KW_RETURN;
     if (n == 3 && memcmp(s, "for", 3) == 0)      return KW_FOR;
     if (n == 2 && memcmp(s, "in", 2) == 0)       return KW_IN;
+    if (n == 5 && memcmp(s, "break", 5) == 0)    return KW_BREAK;
+    if (n == 8 && memcmp(s, "continue", 8) == 0) return KW_CONTINUE;
     if (n == 2 && memcmp(s, "if", 2) == 0)       return KW_IF;
     if (n == 4 && memcmp(s, "else", 4) == 0)     return KW_ELSE;
     if (n == 4 && memcmp(s, "true", 4) == 0)     return KW_TRUE;
@@ -597,6 +613,11 @@ static bool tokenize(AnimScript *sc, const char *src)
         }
         /* Multi-char operators */
         if (c == ':' && p[1] == '=') { push_tok(sc, (Token){ .kind = TOK_REACT, .line = line, .col = col }); p += 2; col += 2; continue; }
+        if (c == '+' && p[1] == '=') { push_tok(sc, (Token){ .kind = TOK_PLUS_ASSIGN, .line = line, .col = col }); p += 2; col += 2; continue; }
+        if (c == '-' && p[1] == '=') { push_tok(sc, (Token){ .kind = TOK_MINUS_ASSIGN, .line = line, .col = col }); p += 2; col += 2; continue; }
+        if (c == '*' && p[1] == '=') { push_tok(sc, (Token){ .kind = TOK_STAR_ASSIGN, .line = line, .col = col }); p += 2; col += 2; continue; }
+        if (c == '/' && p[1] == '=') { push_tok(sc, (Token){ .kind = TOK_SLASH_ASSIGN, .line = line, .col = col }); p += 2; col += 2; continue; }
+        if (c == '%' && p[1] == '=') { push_tok(sc, (Token){ .kind = TOK_PERCENT_ASSIGN, .line = line, .col = col }); p += 2; col += 2; continue; }
         if (c == '-' && p[1] == '>') { push_tok(sc, (Token){ .kind = TOK_ARROW, .line = line, .col = col }); p += 2; col += 2; continue; }
         if (c == '=' && p[1] == '>') { push_tok(sc, (Token){ .kind = TOK_FAT_ARROW, .line = line, .col = col }); p += 2; col += 2; continue; }
         if (c == '=' && p[1] == '=') { push_tok(sc, (Token){ .kind = TOK_EQ, .line = line, .col = col }); p += 2; col += 2; continue; }
@@ -1219,6 +1240,11 @@ static Stmt *parse_block(AnimScript *sc)
     return blk;
 }
 
+static bool is_compound_assign(TokKind k)
+{
+    return k >= TOK_PLUS_ASSIGN && k <= TOK_PERCENT_ASSIGN;
+}
+
 static bool is_fn_shorthand_ahead(const AnimScript *sc)
 {
     uint32_t i = sc->pos;
@@ -1257,6 +1283,12 @@ static Stmt *parse_stmt(AnimScript *sc)
         b = parse_bag_expr(sc, t.line);
         s->u.scene.fields = b->u.bag.fields;
         s->u.scene.count  = b->u.bag.count;
+        return s;
+    }
+    if (t.kind == KW_BREAK || t.kind == KW_CONTINUE)
+    {
+        Stmt *s = new_stmt(sc, t.kind == KW_BREAK ? ST_BREAK : ST_CONTINUE, t.line);
+        advance(sc);
         return s;
     }
     if (t.kind == KW_PLAY || t.kind == KW_LAGGED || t.kind == KW_SEQUENCE || t.kind == KW_AT)
@@ -1423,22 +1455,37 @@ static Stmt *parse_stmt(AnimScript *sc)
         s = new_stmt(sc, ST_FOR_LIST, t.line);
         s->u.for_l.var  = vt.text;
         s->u.for_l.list = e1;
-        s->u.for_l.body = parse_block(sc);
+        skip_nl(sc);
+        s->u.for_l.body = (peek(sc).kind == TOK_LBRACE) ? parse_block(sc) : parse_stmt(sc);
         return s;
     }
     if (t.kind == TOK_LBRACE)
         return parse_block(sc);
 
     /* Assignment (`=`, `:=`), arrow cue (`->`), or expression */
-    if (t.kind == TOK_IDENT &&
-        (peek_skip_nl(sc, 1u).kind == TOK_ASSIGN || peek_skip_nl(sc, 1u).kind == TOK_REACT))
+    if (t.kind == TOK_IDENT)
     {
-        Token    id = advance(sc);
-        Token    op = advance(sc);
-        Stmt    *s  = new_stmt(sc, op.kind == TOK_REACT ? ST_REACT : ST_ASSIGN, id.line);
-        s->u.assign.name = id.text;
-        s->u.assign.rhs  = parse_expr(sc);
-        return s;
+        TokKind nk = peek_skip_nl(sc, 1u).kind;
+        if (nk == TOK_ASSIGN || nk == TOK_REACT || is_compound_assign(nk))
+        {
+            Token id = advance(sc);
+            Token op;
+            Stmt *s;
+            skip_nl(sc);
+            op = advance(sc);
+            if (is_compound_assign(op.kind))
+            {
+                s = new_stmt(sc, ST_COMPOUND_ASSIGN, id.line);
+                s->u.compound.name = id.text;
+                s->u.compound.op   = op.kind;
+                s->u.compound.rhs  = parse_expr(sc);
+                return s;
+            }
+            s = new_stmt(sc, op.kind == TOK_REACT ? ST_REACT : ST_ASSIGN, id.line);
+            s->u.assign.name = id.text;
+            s->u.assign.rhs  = parse_expr(sc);
+            return s;
+        }
     }
 
     {
@@ -1467,40 +1514,59 @@ static EnvScope *env_push(AnimScript *sc, EnvScope *parent)
     return e;
 }
 
+static VarSlot *env_find_local(EnvScope *e, const char *name)
+{
+    uint32_t i;
+    for (i = 0u; i < e->count; ++i)
+        if (strcmp(e->vars[i].name, name) == 0)
+            return &e->vars[i];
+    return NULL;
+}
+
 static VarSlot *env_find(EnvScope *e, const char *name)
 {
     while (e)
     {
-        uint32_t i;
-        for (i = 0u; i < e->count; ++i)
-        {
-            if (strcmp(e->vars[i].name, name) == 0)
-                return &e->vars[i];
-        }
+        VarSlot *slot = env_find_local(e, name);
+        if (slot) return slot;
         e = e->parent;
     }
     return NULL;
 }
 
+static VarSlot *env_alloc_slot(AnimScript *sc, EnvScope *e, const char *name)
+{
+    VarSlot *slot;
+    if (e->count >= e->cap)
+    {
+        uint32_t nc = e->cap ? e->cap * 2u : 32u;
+        VarSlot *nv = (VarSlot *)sc_alloc(sc, (size_t)nc * sizeof *nv);
+        if (e->count > 0u)
+            memcpy(nv, e->vars, (size_t)e->count * sizeof *nv);
+        e->vars = nv;
+        e->cap  = nc;
+    }
+    slot = &e->vars[e->count++];
+    slot->name = name;
+    return slot;
+}
+
 static void env_set(AnimScript *sc, EnvScope *e, const char *name, Val v, bool is_react, Expr *react_expr)
 {
     VarSlot *slot = env_find(e, name);
-    if (!slot)
-    {
-        if (e->count >= e->cap)
-        {
-            uint32_t nc = e->cap ? e->cap * 2u : 32u;
-            VarSlot *nv = (VarSlot *)sc_alloc(sc, (size_t)nc * sizeof *nv);
-            if (e->count > 0u)
-                memcpy(nv, e->vars, (size_t)e->count * sizeof *nv);
-            e->vars = nv;
-            e->cap  = nc;
-        }
-        slot = &e->vars[e->count++];
-        slot->name = name;
-    }
+    if (!slot) slot = env_alloc_slot(sc, e, name);
     slot->is_reactive = is_react;
     slot->react_expr  = react_expr;
+    slot->val         = v;
+}
+
+/* Loop variables shadow outer bindings instead of overwriting them. */
+static void env_set_local(AnimScript *sc, EnvScope *e, const char *name, Val v)
+{
+    VarSlot *slot = env_find_local(e, name);
+    if (!slot) slot = env_alloc_slot(sc, e, name);
+    slot->is_reactive = false;
+    slot->react_expr  = NULL;
     slot->val         = v;
 }
 
@@ -1753,6 +1819,12 @@ static Val invoke_script_fn(AnimScript *sc, ScriptFn *fn, const Val *args, uint3
     EnvScope  loc  = { .vars = local_slots, .count = 0u, .cap = 64u, .parent = sc->global };
     uint32_t  i;
     Val       res  = val_nil();
+    uint32_t  prev_depth = sc->loop_depth;
+    bool      prev_break = sc->breaking;
+    bool      prev_cont  = sc->continuing;
+    sc->loop_depth = 0u;
+    sc->breaking   = false;
+    sc->continuing = false;
 
     for (i = 0u; i < fn->param_count && i < 64u; ++i)
     {
@@ -1778,7 +1850,10 @@ static Val invoke_script_fn(AnimScript *sc, ScriptFn *fn, const Val *args, uint3
         sc->returning = prev_ret;
         sc->ret_val   = prev_rv;
     }
-    sc->cur_env = prev;
+    sc->cur_env    = prev;
+    sc->loop_depth = prev_depth;
+    sc->breaking   = prev_break;
+    sc->continuing = prev_cont;
     (void)line;
     return res;
 }
@@ -2408,6 +2483,24 @@ static Val eval_builtin(AnimScript *sc, const char *name, const Expr *const *raw
     AnimScene *s = sc->scene;
 
     /* ---- Math & Vector / Color Helpers ---- */
+    if (str_eq(name, "range") && ac >= 1 && ac <= 3)
+    {
+        /* range(end), range(start, end), range(start, end, step) — end exclusive. */
+        Val v = { .kind = VAL_RANGE };
+        if (ac == 1u)
+        {
+            v.u.range.lo = 0.0;
+            v.u.range.hi = as_num(sc, args[0], 0.0);
+        }
+        else
+        {
+            v.u.range.lo = as_num(sc, args[0], 0.0);
+            v.u.range.hi = as_num(sc, args[1], 0.0);
+        }
+        v.u.range.step     = (ac == 3u) ? as_num(sc, args[2], 1.0) : 1.0;
+        v.u.range.has_step = (ac == 3u);
+        return v;
+    }
     if (str_eq(name, "sin") && ac >= 1)   return val_num(sin(as_num(sc, args[0], 0.0)));
     if (str_eq(name, "cos") && ac >= 1)   return val_num(cos(as_num(sc, args[0], 0.0)));
     if (str_eq(name, "tan") && ac >= 1)   return val_num(tan(as_num(sc, args[0], 0.0)));
@@ -5068,7 +5161,7 @@ static void exec_scene_bag(AnimScript *sc, const BagField *fields, uint32_t coun
 
 static void exec_stmt(AnimScript *sc, const Stmt *st)
 {
-    if (!st || sc->has_error || sc->returning)
+    if (!st || sc->has_error || sc->returning || sc->breaking || sc->continuing)
         return;
 
     switch (st->kind)
@@ -5086,6 +5179,49 @@ static void exec_stmt(AnimScript *sc, const Stmt *st)
                 break;
             }
             env_set(sc, sc->cur_env, st->u.assign.name, v, false, NULL);
+            break;
+        }
+        case ST_COMPOUND_ASSIGN:
+        {
+            VarSlot *slot = env_find(sc->cur_env, st->u.compound.name);
+            Val      rv, cur, out = val_nil();
+            if (!slot)
+            {
+                sc_error(sc, st->line, "undefined identifier '%s'", st->u.compound.name);
+                break;
+            }
+            cur = (slot->is_reactive && slot->react_expr) ? eval_expr(sc, slot->react_expr) : slot->val;
+            rv  = eval_expr(sc, st->u.compound.rhs);
+            if ((st->u.compound.op == TOK_PLUS_ASSIGN || st->u.compound.op == TOK_MINUS_ASSIGN) &&
+                cur.kind == VAL_VEC && rv.kind == VAL_VEC)
+            {
+                double sgn = (st->u.compound.op == TOK_PLUS_ASSIGN) ? 1.0 : -1.0;
+                out = val_vec(ANIM_V3(cur.u.vec.x + sgn * rv.u.vec.x,
+                                     cur.u.vec.y + sgn * rv.u.vec.y,
+                                     cur.u.vec.z + sgn * rv.u.vec.z));
+            }
+            else
+            {
+                double a = as_num(sc, cur, 0.0), b = as_num(sc, rv, 0.0), r = a;
+                switch (st->u.compound.op)
+                {
+                    case TOK_PLUS_ASSIGN:    r = a + b; break;
+                    case TOK_MINUS_ASSIGN:   r = a - b; break;
+                    case TOK_STAR_ASSIGN:    r = a * b; break;
+                    case TOK_SLASH_ASSIGN:   r = fabs(b) > 1e-12 ? a / b : 0.0; break;
+                    case TOK_PERCENT_ASSIGN: r = fabs(b) > 1e-12 ? fmod(a, b) : 0.0; break;
+                    default: break;
+                }
+                out = val_num(r);
+            }
+            if (slot->val.kind == VAL_TRACKER && out.kind == VAL_NUM)
+                anim_tracker_set(sc->scene, slot->val.u.tracker, (float)out.u.num);
+            else
+            {
+                slot->val         = out;
+                slot->is_reactive = false;
+                slot->react_expr  = NULL;
+            }
             break;
         }
         case ST_REACT:
@@ -5109,7 +5245,8 @@ static void exec_stmt(AnimScript *sc, const Stmt *st)
             exec_scene_bag(sc, st->u.scene.fields, st->u.scene.count);
             break;
         case ST_BLOCK:
-            for (uint32_t i = 0u; i < st->u.block.count && !sc->has_error && !sc->returning; ++i)
+            for (uint32_t i = 0u; i < st->u.block.count && !sc->has_error && !sc->returning &&
+                                  !sc->breaking && !sc->continuing; ++i)
                 exec_stmt(sc, st->u.block.items[i]);
             break;
         case ST_IF:
@@ -5124,37 +5261,69 @@ static void exec_stmt(AnimScript *sc, const Stmt *st)
             EnvScope *prev = sc->cur_env;
             EnvScope *loc  = env_push(sc, prev);
             sc->cur_env = loc;
+            sc->loop_depth++;
             if (lv.kind == VAL_RANGE)
             {
                 double lo   = lv.u.range.lo;
                 double hi   = lv.u.range.hi;
-                double step = lv.u.range.has_step && fabs(lv.u.range.step) > 1e-9 ? lv.u.range.step : 1.0;
-                for (double x = lo; (step > 0.0 ? x < hi - 1e-9 : x > hi + 1e-9) && !sc->has_error && !sc->returning; x += step)
+                double step = lv.u.range.has_step ? lv.u.range.step : (hi >= lo ? 1.0 : -1.0);
+                /* Scale the endpoint epsilon with the step so tiny float ranges behave
+                 * the same way as large ones (a fixed 1e-9 would eat small ranges). */
+                double eps   = fabs(step) * 1e-9;
+                double niter = fabs(step) > 1e-15
+                             ? ceil((step > 0.0 ? hi - lo : lo - hi) / fabs(step) - 1e-9) : 0.0;
+                if (fabs(step) < 1e-15)
+                    sc_error(sc, st->line, "for: range step cannot be zero");
+                else if (niter > (double)SC_MAX_LOOP_ITERS)
+                    sc_error(sc, st->line, "for: too many iterations (cap %d)", SC_MAX_LOOP_ITERS);
+                else
                 {
-                    env_set(sc, loc, st->u.for_l.var, val_num(x), false, NULL);
-                    exec_stmt(sc, st->u.for_l.body);
+                    for (uint32_t k = 0u; k < (uint32_t)SC_MAX_LOOP_ITERS; ++k)
+                    {
+                        double x = lo + (double)k * step;
+                        if (!(step > 0.0 ? x < hi - eps : x > hi + eps)) break;
+                        env_set_local(sc, loc, st->u.for_l.var, val_num(x));
+                        sc->continuing = false;
+                        exec_stmt(sc, st->u.for_l.body);
+                        if (sc->has_error || sc->returning || sc->breaking) break;
+                    }
                 }
             }
             else if (lv.kind == VAL_LIST)
             {
-                for (uint32_t i = 0u; i < lv.u.list.count && !sc->has_error && !sc->returning; ++i)
+                for (uint32_t i = 0u; i < lv.u.list.count && !sc->has_error && !sc->returning && !sc->breaking; ++i)
                 {
-                    env_set(sc, loc, st->u.for_l.var, lv.u.list.items[i], false, NULL);
+                    env_set_local(sc, loc, st->u.for_l.var, lv.u.list.items[i]);
+                    sc->continuing = false;
                     exec_stmt(sc, st->u.for_l.body);
                 }
             }
             else if (lv.kind == VAL_VEC)
             {
                 double comp[3] = { lv.u.vec.x, lv.u.vec.y, lv.u.vec.z };
-                for (uint32_t i = 0u; i < 3u && !sc->has_error && !sc->returning; ++i)
+                for (uint32_t i = 0u; i < 3u && !sc->has_error && !sc->returning && !sc->breaking; ++i)
                 {
-                    env_set(sc, loc, st->u.for_l.var, val_num(comp[i]), false, NULL);
+                    env_set_local(sc, loc, st->u.for_l.var, val_num(comp[i]));
+                    sc->continuing = false;
                     exec_stmt(sc, st->u.for_l.body);
                 }
             }
-            sc->cur_env = prev;
+            else if (!sc->has_error)
+                sc_error(sc, st->line, "for: expected a range, list, or vector");
+            sc->loop_depth--;
+            sc->cur_env    = prev;
+            sc->breaking   = false; /* consumed by this loop */
+            sc->continuing = false;
             break;
         }
+        case ST_BREAK:
+            if (!sc->loop_depth) sc_error(sc, st->line, "'break' only valid inside a for loop");
+            else sc->breaking = true;
+            break;
+        case ST_CONTINUE:
+            if (!sc->loop_depth) sc_error(sc, st->line, "'continue' only valid inside a for loop");
+            else sc->continuing = true;
+            break;
         case ST_FN:
         {
             ScriptFn *fn = (ScriptFn *)sc_alloc(sc, sizeof *fn);
@@ -5386,7 +5555,10 @@ bool anim_script_exec_string(AnimScript *sc, AnimScene *scene, AnimTimeline *tl,
     sc->pos       = 0u;
     sc->has_error = false;
     sc->err[0]    = '\0';
-    sc->returning = false;
+    sc->returning  = false;
+    sc->loop_depth = 0u;
+    sc->breaking   = false;
+    sc->continuing = false;
     sc->in_play   = false;
     sc->play_count = 0u;
     sc->cur_env   = sc->global;

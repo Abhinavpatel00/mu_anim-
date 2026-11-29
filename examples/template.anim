@@ -1,0 +1,81 @@
+// ============================================================
+// TEMPLATE - Copy this file to start your own animation
+// ============================================================
+
+scene {
+    bg: #000000 -> #030712,
+    tonemap: agx,
+    fps: 60,
+    blur: 1
+}
+
+// ============================================================
+// VARIABLES & TRACKERS
+// ============================================================
+// Regular variables (use in expressions)
+PI = 3.14159
+
+// Trackers (animate with `name -> value` in play blocks)
+t := 0.0           // main time
+angle := 0.0       // angle for rotation
+scale := 1.0       // scale factor
+
+// Functions
+fn circle_pos(angle) {
+    return (cos(angle), sin(angle))
+}
+
+// ============================================================
+// OBJECTS
+// ============================================================
+// Reactive position (auto-updates when angle changes)
+x := cos(angle)
+y := sin(angle)
+
+// Point on unit circle
+dot_on_circle = dot(pos: (x, y), r: 0.1).fill(#F9E26B).glow(1.0)
+trail = traced_path(dot_on_circle, #F9E26B, 2.0, 120)
+
+// Vector from origin to point
+radius_vec = arrow((0,0), (x, y)).color(#38BDF8).stroke(3).glow(0.3)
+
+// Axes
+ax = axes(x: -2..2:1, y: -2..2:1, size: (8, 8), ticks: true, grid: true).pos(0, 0)
+
+// Labels
+title = text("Unit Circle", 0.4).pos(0, 3.2).fill(WHITE).glow(0.2)
+angle_text = text("angle = ", 0.3).pos(-3, -2.5).fill(#38BDF8)
+angle_val = decimal(angle, 2).pos(-2, -2.5).fill(#F9E26B)
+
+// ============================================================
+// ANIMATION TIMELINE
+// ============================================================
+
+// Scene setup
+play(1s) {
+    write(title)
+    create(ax)
+    grow(radius_vec)
+    grow(dot_on_circle)
+    fade_in(angle_text, angle_val)
+}
+
+// Animate around circle
+play(4s, rate: linear) {
+    angle -> 2 * PI
+    show(trail)
+}
+
+// Scale up
+play(1s, rate: smooth) {
+    scale -> 2.0
+    // Need to update position for scaled circle
+}
+
+// Reset
+play(1s, rate: smooth) {
+    scale -> 1.0
+    angle -> 0.0
+}
+
+~1.0

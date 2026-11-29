@@ -10,6 +10,7 @@
  *    - Inline Typst math literals (`$bold(r)(t)$`) and vector tuples (`(x, y)`)
  *    - Reactive `:=` bindings compiled into ValueTracker + updater DAG
  *    - Inline lambdas (`x => sin(x)`), `f(x) = ...`, ranges (`0..10:0.5`), CSG
+ *    - Loops (`for x in range(...)`, nested, `break`, `continue`, `+=`) including play blocks
  *    - Synchronized timeline blocks (`play`, `lagged`, `sequence`, `at`, `~dur`)
  * ==========================================================================*/
 

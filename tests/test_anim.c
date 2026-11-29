@@ -1912,6 +1912,73 @@ int main(void)
                 anim_scene_destroy(s5);
             }
 
+            /* 14b. .anim DSL: for-loop ranges, nested loops, break/continue, compound assign */
+            {
+                const char *loops_src =
+                    "sum := 0\n"
+                    "n := 0\n"
+                    "i := 99\n"
+                    "for i in range(0, 6, 2) { sum += i; n += 1 }\n"
+                    "for a in range(3) {\n"
+                    "    for b in range(4) {\n"
+                    "        if (b == 2) { continue }\n"
+                    "        if (a == 2) { break }\n"
+                    "        sum += a * b\n"
+                    "    }\n"
+                    "}\n"
+                    "for j in range(5, 0, -1) { sum += j }\n"
+                    "for k in 0..3 { if (k == 2) { break }; n += 10 }\n"
+                    "for f in range(0, 1, 0.1) { sum += f; n += 1 }\n"
+                    "for g in 0..0.00000001:0.000000001 { n += 1 }\n"
+                    "for t in range(3) { d = dot(r: 0.1).pos(t, 0); play(0.5s) { fade_in(d) } }\n"
+                    "after_i = i\n";
+                AnimScene     *ls  = anim_scene_create();
+                AnimTimeline  *ltl = anim_timeline_create();
+                AnimScript    *lsc = anim_script_create();
+                AnimScriptOpts lopts;
+                bool lok = anim_script_exec_string(lsc, ls, ltl, loops_src, "dsl_loops_test.anim", &lopts);
+                CHECK(lok, "DSL loop script parsed & executed");
+                if (!lok) fprintf(stderr, "DSL LOOPS ERROR: %s\n", anim_script_error(lsc));
+                if (lok)
+                {
+                    AnimTrackerId tsum = anim_script_get_tracker(lsc, "sum");
+                    AnimTrackerId tn   = anim_script_get_tracker(lsc, "n");
+                    AnimTrackerId ti   = anim_script_get_tracker(lsc, "after_i");
+                    CHECK(ANIM_TRACKER_VALID(tsum) && ANIM_TRACKER_VALID(tn) && ANIM_TRACKER_VALID(ti),
+                          "DSL loop accumulators exposed as trackers");
+                    if (ANIM_TRACKER_VALID(tsum) && ANIM_TRACKER_VALID(tn) && ANIM_TRACKER_VALID(ti))
+                    {
+                        CHECK(fabsf(anim_tracker_get(ls, tsum) - 29.5f) < 1e-3f,
+                              "DSL loops: range/compound assign/nested loop/reverse range/float step sum == 29.5");
+                        CHECK(fabsf(anim_tracker_get(ls, tn) - 43.0f) < 1e-5f,
+                              "DSL loops: break and float-step ranges iterate the expected count (n == 43)");
+                        CHECK(fabsf(anim_tracker_get(ls, ti) - 99.0f) < 1e-5f,
+                              "DSL loops: loop variable shadows outer binding");
+                    }
+                    CHECK(fabsf(anim_timeline_duration(ltl) - 1.5f) < 1e-4f,
+                          "DSL loops: play blocks inside for append to timeline");
+                }
+                anim_script_destroy(lsc);
+                anim_timeline_destroy(ltl);
+                anim_scene_destroy(ls);
+
+                {
+                    const char *bad_scripts[2] = { "break\n", "for i in 0..3:0 { }\n" };
+                    const char *bad_names[2]   = { "bad_break.anim", "bad_step.anim" };
+                    for (int bi = 0; bi < 2; ++bi)
+                    {
+                        AnimScript   *bad = anim_script_create();
+                        AnimScene    *bs  = anim_scene_create();
+                        AnimTimeline *bt  = anim_timeline_create();
+                        CHECK(!anim_script_exec_string(bad, bs, bt, bad_scripts[bi], bad_names[bi], NULL),
+                              bi == 0 ? "DSL rejects break outside a loop" : "DSL rejects zero loop step");
+                        anim_script_destroy(bad);
+                        anim_timeline_destroy(bt);
+                        anim_scene_destroy(bs);
+                    }
+                }
+            }
+
             /* 15. .anim DSL: stats/PRNG, reactive curve/surface re-evaluation, and Physics/CS/DataViz builders */
             {
                 const char *react_src =

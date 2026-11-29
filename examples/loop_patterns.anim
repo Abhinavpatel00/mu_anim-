@@ -1,0 +1,36 @@
+// ============================================================
+// Loop patterns: nested for loops, range(), break/continue,
+// compound assignment, and play blocks generated inside loops.
+// ============================================================
+
+scene {
+    bg: #000000 -> #050812,
+    tonemap: agx,
+    fps: 60,
+    blur: 1
+}
+
+title = text("Nested loops", 0.42).pos(0, 3.0).fill(WHITE).glow(0.2)
+count := 0
+
+// Build a dot grid; skip the centre, and stop early on the top row.
+for row in range(-2, 3) {
+    for col in range(-3, 4) {
+        if (row == 0 && col == 0) { continue }
+        if (row == 2 && col > 1)  { break }
+        d = dot(r: 0.06).pos(col * 0.55, row * 0.55).fill(#38BDF8, 0.85).glow(0.25)
+        play(0.12s) { grow(d) }
+        count += 1
+    }
+}
+
+// Reverse range: walk the grid back, fading dots out.
+for row in range(2, -3, -1) {
+    for col in range(3, -4, -1) {
+        d = dot(r: 0.06).pos(col * 0.55, row * 0.55).fill(#F9E26B, 0.85)
+        play(0.08s) { fade_in(d) }
+    }
+}
+
+play(1s) { write(title) }
+~0.5

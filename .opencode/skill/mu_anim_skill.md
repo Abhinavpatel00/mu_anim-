@@ -41,6 +41,34 @@ y := sin(x) * 2.0
 f(x) = x * x - 0.5  // function literal
 ```
 
+### Loops & Control Flow
+```anim
+// for/var in range, list, or vector; range() ends are exclusive
+for i in range(5) { }
+for i in range(-2, 3) { }
+for i in range(-2, 3, 2) { }
+for i in 0..10:2 { }        // literal range syntax
+for x in [1, 2, 3] { }
+for c in (1.0, 2.0, 3.0) { }
+
+// nested loops, break/continue, compound assignment
+total := 0
+for row in range(3) {
+    for col in range(4) {
+        if (col == 2) { continue }
+        if (row == 2) { break }
+        total += row * col
+    }
+}
+
+// play blocks inside loops generate timeline beats
+for i in range(3) {
+    d = dot(r: 0.1).pos(i, 0)
+    play(0.5s) { grow(d) }
+}
+```
+Loop variables shadow outer bindings; reverse ranges (`range(3, 0, -1)`) count down. Float steps (`0..1:0.05`) are supported with an end-exclusive, step-scaled tolerance. See `examples/loop_patterns.anim`.
+
 ### Geometry Constructors
 ```anim
 // 2D primitives

@@ -1,0 +1,305 @@
+#!/bin/bash
+# anim_dsl_watch - Hot reloading wrapper for anim_dsl (no external deps required)
+# Usage: ./anim_dsl_watch script.anim [args...] [--watch]
+#
+# Features:
+#   - Hot reload on file save
+#   - Focus preservation on X11 (xdotool) and Wayland (ydotool)
+#   - Kills entire process group (window + vulkan + gpu)
+#   - Zero hard dependencies (tools auto-detected)
+
+set -e
+
+SCRIPT=""
+ARGS=()
+WATCH_MODE=false
+
+# Parse args
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --watch|-w)
+            WATCH_MODE=true
+            shift
+            ;;
+        --help|-h)
+            echo "Usage: $0 <script.anim> [anim_dsl options] [--watch]"
+            echo ""
+            echo "Options:"
+            echo "  --watch, -w         Enable hot reloading (restart on file change)"
+            echo "  --no-focus          Disable focus preservation (faster)"
+            echo "  --focus-tool <tool> Force focus tool: xdotool|ydotool|auto"
+            echo "  All other options passed to anim_dsl"
+            echo ""
+            echo "Example:"
+            echo "  $0 examples/template.anim --watch"
+            echo "  $0 examples/template.anim --watch --width 640 --height 360"
+            exit 0
+            ;;
+        --no-focus)
+            PRESERVE_FOCUS=false
+            shift
+            ;;
+        --focus-tool)
+            FORCE_FOCUS_TOOL="$2"
+            shift 2
+            ;;
+        *)
+            if [[ -z "$SCRIPT" && "$1" == *.anim ]]; then
+                SCRIPT="$1"
+            else
+                ARGS+=("$1")
+            fi
+            shift
+            ;;
+    esac
+done
+
+PRESERVE_FOCUS=${PRESERVE_FOCUS:-true}
+FORCE_FOCUS_TOOL=${FORCE_FOCUS_TOOL:-auto}
+
+if [[ -z "$SCRIPT" ]]; then
+    echo "Error: No .anim script specified"
+    echo "Usage: $0 <script.anim> [anim_dsl options] [--watch]"
+    exit 1
+fi
+
+if [[ ! -f "$SCRIPT" ]]; then
+    echo "Error: Script not found: $SCRIPT"
+    exit 1
+fi
+
+SCRIPT_ABS=$(realpath "$SCRIPT")
+SCRIPT_DIR=$(dirname "$SCRIPT_ABS")
+SCRIPT_NAME=$(basename "$SCRIPT_ABS")
+
+echo "=== anim_dsl_watch ==="
+echo "Script: $SCRIPT_ABS"
+echo "Args: ${ARGS[*]}"
+echo "Watch mode: $WATCH_MODE"
+echo ""
+
+# ============================================================
+# Focus Tool Detection
+# ============================================================
+
+detect_focus_tool() {
+    if [[ "$FORCE_FOCUS_TOOL" != "auto" ]]; then
+        echo "$FORCE_FOCUS_TOOL"
+        return
+    fi
+
+    # Check for xdotool (X11)
+    if command -v xdotool >/dev/null 2>&1; then
+        # Verify we're on X11
+        if [[ "$XDG_SESSION_TYPE" != "wayland" && -n "$DISPLAY" ]]; then
+            echo "xdotool"
+            return
+        fi
+    fi
+
+    # Check for ydotool (Wayland)
+    if command -v ydotool >/dev/null 2>&1; then
+        # Check if ydotoold is running
+        if pgrep -x ydotoold >/dev/null || [[ -S /run/ydotool.socket || -S /tmp/ydotool.socket || -S ~/.ydotool_socket ]]; then
+            echo "ydotool"
+            return
+        else
+            echo "Note: ydotool found but ydotoold daemon not running" >&2
+            echo "      Start with: sudo ydotoold &" >&2
+        fi
+    fi
+
+    echo "none"
+}
+
+FOCUS_TOOL=$(detect_focus_tool)
+
+if [[ "$PRESERVE_FOCUS" == "true" && "$FOCUS_TOOL" == "none" ]]; then
+    echo "Focus preservation disabled (no working tool found)"
+    echo "  X11:  install xdotool"
+    echo "  Wayland: install ydotool + run 'sudo ydotoold &'"
+    PRESERVE_FOCUS=false
+elif [[ "$PRESERVE_FOCUS" == "true" ]]; then
+    echo "Focus tool: $FOCUS_TOOL"
+fi
+
+# ============================================================
+# Focus Tool Wrappers
+# ============================================================
+
+get_active_window() {
+    case "$FOCUS_TOOL" in
+        xdotool)
+            xdotool getactivewindow 2>/dev/null
+            ;;
+        ydotool)
+            # ydotool doesn't have direct "get active window"
+            # We'll track the last known editor window differently
+            # For now, return empty - we'll use a different approach
+            ;;
+    esac
+}
+
+# For ydotool, we need to track the editor window at startup
+# and use ydotool key to switch back (Alt+Tab or similar)
+save_editor_window() {
+    case "$FOCUS_TOOL" in
+        xdotool)
+            xdotool getactivewindow 2>/dev/null
+            ;;
+        ydotool)
+            # On Wayland, we can't easily get window ID
+            # Instead, we'll use a key combination to switch back
+            # Save the fact that we're in editor
+            echo "editor" > /tmp/anim_dsl_editor_focus
+            ;;
+    esac
+}
+
+restore_focus() {
+    case "$FOCUS_TOOL" in
+        xdotool)
+            local win_id=$1
+            if [[ -n "$win_id" && "$win_id" != "0" ]]; then
+                xdotool windowactivate "$win_id" 2>/dev/null &
+            fi
+            ;;
+        ydotool)
+            # Use Alt+Tab to switch back to previous window
+            # This assumes editor was the previous window
+            ydotool key 56:1 23:1 23:0 56:0 2>/dev/null &  # Alt+Tab press+release
+            ;;
+    esac
+}
+
+# ============================================================
+# Process Management
+# ============================================================
+
+kill_anim_dsl() {
+    local pid=$1
+    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+        # Kill entire process group
+        kill -TERM -"$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null
+        sleep 0.15
+        if kill -0 "$pid" 2>/dev/null; then
+            kill -KILL -"$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null
+            sleep 0.1
+        fi
+        wait "$pid" 2>/dev/null || true
+    fi
+}
+
+run_anim_dsl() {
+    echo ">>> Running anim_dsl ${ARGS[*]}"
+    setsid ./anim_dsl "$SCRIPT_ABS" "${ARGS[@]}" &
+    PID=$!
+    echo "    Started with PID $PID (PGID $PID)"
+}
+
+get_mtime() {
+    stat -c %Y "$SCRIPT_ABS" 2>/dev/null || stat -f %m "$SCRIPT_ABS" 2>/dev/null
+}
+
+# ============================================================
+# Main
+# ============================================================
+
+if [[ -z "$SCRIPT" ]]; then
+    echo "Error: No .anim script specified"
+    echo "Usage: $0 <script.anim> [anim_dsl options] [--watch]"
+    exit 1
+fi
+
+if [[ ! -f "$SCRIPT" ]]; then
+    echo "Error: Script not found: $SCRIPT"
+    exit 1
+fi
+
+SCRIPT_ABS=$(realpath "$SCRIPT")
+SCRIPT_DIR=$(dirname "$SCRIPT_ABS")
+SCRIPT_NAME=$(basename "$SCRIPT_ABS")
+
+echo "=== anim_dsl_watch ==="
+echo "Script: $SCRIPT_ABS"
+echo "Args: ${ARGS[*]}"
+echo "Watch mode: $WATCH_MODE"
+echo "Preserve focus: $PRESERVE_FOCUS"
+echo "Focus tool: $FOCUS_TOOL"
+echo ""
+
+if [[ "$WATCH_MODE" == "true" ]]; then
+    echo "Starting hot reload mode... (press Ctrl+C to stop)"
+    echo ""
+    
+    LAST_MTIME=$(stat -c %Y "$SCRIPT_ABS" 2>/dev/null || stat -f %m "$SCRIPT_ABS" 2>/dev/null)
+    
+    # Save editor window before first run
+    EDITOR_WINDOW=""
+    if [[ "$PRESERVE_FOCUS" == "true" && "$FOCUS_TOOL" != "none" ]]; then
+        save_editor_window
+        EDITOR_WINDOW=$(get_active_window)
+        echo "Editor window: $EDITOR_WINDOW"
+    fi
+    
+    # Initial run
+    run_anim_dsl
+    
+    # Wait for window to appear and restore focus
+    if [[ "$PRESERVE_FOCUS" == "true" && -n "$EDITOR_WINDOW" ]]; then
+        sleep 0.5
+        restore_focus "$EDITOR_WINDOW"
+    fi
+    
+    echo "Watching $SCRIPT_NAME for changes..."
+    echo "Press Ctrl+C to stop"
+    echo ""
+    
+    trap 'echo ""; echo "Stopping..."; kill_anim_dsl "$PID"; exit 0' INT TERM
+    
+    while true; do
+        sleep 0.5
+        
+        # Check if process died
+        if ! kill -0 "$PID" 2>/dev/null; then
+            wait "$PID" 2>/dev/null || true
+            echo "Process ended unexpectedly, restarting..."
+            run_anim_dsl
+            LAST_MTIME=$(stat -c %Y "$SCRIPT_ABS" 2>/dev/null || stat -f %m "$SCRIPT_ABS" 2>/dev/null)
+            continue
+        fi
+        
+        # Check file modification
+        CURRENT_MTIME=$(stat -c %Y "$SCRIPT_ABS" 2>/dev/null || stat -f %m "$SCRIPT_ABS" 2>/dev/null)
+        if [[ "$CURRENT_MTIME" != "$LAST_MTIME" ]]; then
+            echo ""
+            echo "=== File changed: $SCRIPT_NAME ==="
+            
+            # Save current editor window BEFORE killing
+            if [[ "$PRESERVE_FOCUS" == "true" && "$FOCUS_TOOL" != "none" ]]; then
+                save_editor_window
+                EDITOR_WINDOW=$(get_active_window)
+            fi
+            
+            # Kill previous process
+            kill_anim_dsl "$PID"
+            
+            sleep 0.2
+            
+            # Restart
+            run_anim_dsl
+            LAST_MTIME=$(stat -c %Y "$SCRIPT_ABS" 2>/dev/null || stat -f %m "$SCRIPT_ABS" 2>/dev/null)
+            
+            # Restore focus to editor after new window opens
+            if [[ "$PRESERVE_FOCUS" == "true" && -n "$EDITOR_WINDOW" ]]; then
+                sleep 0.6
+                restore_focus "$EDITOR_WINDOW"
+            fi
+        fi
+    done
+    
+    kill_anim_dsl "$PID"
+else
+    run_anim_dsl
+    wait "$PID"
+fi

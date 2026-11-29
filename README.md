@@ -136,6 +136,25 @@ Shaders are resolved automatically from `$MU_ANIM_SHADER_DIR`, `./shaders/`, or 
 ./mu_anim
 ```
 
+### Loops in `.anim` scripts
+
+`for` loops build objects and timeline beats procedurally. Ranges are end-exclusive; `range(n)`, `range(lo, hi)` and `range(lo, hi, step)` are all supported, as are literal ranges (`0..10:2`). Nested loops, `break`, `continue` and compound assignment (`+=`, `-=`, `*=`, `/=`, `%=`) work inside them, including around `play` blocks:
+
+```anim
+count := 0
+for row in range(-2, 3) {
+    for col in range(-3, 4) {
+        if (row == 0 && col == 0) { continue }
+        if (row == 2 && col > 1)  { break }
+        d = dot(r: 0.06).pos(col * 0.55, row * 0.55)
+        play(0.12s) { grow(d) }
+        count += 1
+    }
+}
+```
+
+Loop variables are scoped to the loop body; reverse ranges such as `range(3, 0, -1)` walk downwards. Float steps work too (`for t in 0..1:0.05 { ... }`), with an end-exclusive, step-scaled tolerance. See `examples/loop_patterns.anim` for a complete script.
+
 *(Note: In headless environments without a hardware GPU, set `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json` to use Mesa Lavapipe.)*
 
 ## Recompiling Shaders (Optional)
