@@ -11,6 +11,8 @@
 #define STBI_FAILURE_USERMSG
 #include "third_party/stb/stb_image.h"
 
+#include <hb.h> /* HarfBuzz: GPOS kerning, mark positioning, OpenType shaping */
+
 #include <ctype.h>
 #include <sys/stat.h>
 
@@ -22,6 +24,9 @@ typedef struct CachedFont {
     uint8_t        *data;
     size_t          size;
     stbtt_fontinfo  info;
+    hb_blob_t      *hb_blob; /* HarfBuzz view over `data` (same lifetime) */
+    hb_face_t      *hb_face;
+    hb_font_t      *hb_font;
 } CachedFont;
 
 static CachedFont g_font_cache[16];
@@ -71,6 +76,20 @@ static const CachedFont *load_cached_font_exact(const char *path)
             {
                 free(bytes);
                 return NULL;
+            }
+            g_font_cache[i].hb_blob = hb_blob_create((const char *)g_font_cache[i].data,
+                                                     (unsigned int)g_font_cache[i].size,
+                                                     HB_MEMORY_MODE_READONLY, NULL, NULL);
+            g_font_cache[i].hb_face = g_font_cache[i].hb_blob
+                                      ? hb_face_create(g_font_cache[i].hb_blob, 0u)
+                                      : NULL;
+            g_font_cache[i].hb_font = g_font_cache[i].hb_face
+                                      ? hb_font_create(g_font_cache[i].hb_face)
+                                      : NULL;
+            if (g_font_cache[i].hb_font)
+            {
+                int upem = (int)hb_face_get_upem(g_font_cache[i].hb_face);
+                hb_font_set_scale(g_font_cache[i].hb_font, upem, upem); /* positions in font units */
             }
             g_font_cache[i].loaded = true;
             return &g_font_cache[i];
@@ -130,55 +149,124 @@ static uint32_t utf8_next(const char **p)
     return 0xFFFDu;
 }
 
-AnimId anim_text(AnimScene *s, const char *font_path, const char *utf8, float world_height)
+/* ----------------------------------------------------- harfbuzz shaping */
+
+typedef struct ShapedGlyph {
+    uint32_t gid;
+    float    x_off, y_off; /* font units relative to the baseline pen */
+    float    x_adv;        /* font units */
+} ShapedGlyph;
+
+/* Shape utf8[0..len) into out (capacity len: 1 codepoint is >= 1 byte).
+   Returns glyph count. HarfBuzz applies GPOS kerning and mark positioning;
+   falls back to stb codepoint metrics + 'kern' pairs if no hb face exists.
+   liga/clig are disabled so glyph count stays 1:1 with codepoints —
+   anim_text_set_t2c() indexes children by codepoint. */
+static int shape_run(const CachedFont *cf, const char *utf8, size_t len,
+                     ShapedGlyph *out, int max_out)
 {
-    const CachedFont *cf    = load_cached_font(font_path);
-    AnimId            grp   = anim_group(s, NULL, 0u);
-    int               ascent, descent, line_gap;
-    float             scale;
-    float             pen_x = 0.0f;
-    float             pen_y = 0.0f;
-    uint32_t          prev_cp = 0u;
-    const char       *p     = utf8 ? utf8 : "";
-
-    if (!cf || !ANIM_ID_VALID(grp))
-        return grp;
-
-    stbtt_GetFontVMetrics(&cf->info, &ascent, &descent, &line_gap);
-    scale = (world_height > 0.0f ? world_height : 0.6f) / (float)MU_MAX(ascent - descent, 1);
-
-    while (*p)
+    if (cf->hb_font)
     {
-        uint32_t       cp     = utf8_next(&p);
-        int            adv    = 0;
-        int            lsb    = 0;
-        stbtt_vertex  *verts  = NULL;
-        int            nverts;
-        AnimId         glyph;
-        int            i;
+        hb_buffer_t     *buf;
+        hb_glyph_info_t *gi;
+        hb_glyph_position_t *gp;
+        hb_feature_t     feats[2];
+        unsigned int     ng = 0u, i;
+        int              n  = 0;
 
-        if (cp == '\n')
+        buf = hb_buffer_create();
+        hb_buffer_add_utf8(buf, utf8, (int)len, 0, (int)len);
+        hb_buffer_guess_segment_properties(buf);
+        feats[0].tag   = HB_TAG('l', 'i', 'g', 'a');
+        feats[0].value = 0u;
+        feats[0].start = HB_FEATURE_GLOBAL_START;
+        feats[0].end   = HB_FEATURE_GLOBAL_END;
+        feats[1].tag   = HB_TAG('c', 'l', 'i', 'g');
+        feats[1].value = 0u;
+        feats[1].start = HB_FEATURE_GLOBAL_START;
+        feats[1].end   = HB_FEATURE_GLOBAL_END;
+        hb_shape(cf->hb_font, buf, feats, 2);
+        gi = hb_buffer_get_glyph_infos(buf, &ng);
+        gp = hb_buffer_get_glyph_positions(buf, &ng);
+        for (i = 0u; i < ng && n < max_out; ++i)
         {
-            pen_x   = 0.0f;
-            pen_y  -= (float)(ascent - descent + line_gap) * scale * 1.2f;
-            prev_cp = 0u;
+            out[n].gid   = gi[i].codepoint; /* after shaping: codepoint = glyph index */
+            out[n].x_off = (float)gp[i].x_offset;
+            out[n].y_off = (float)gp[i].y_offset;
+            out[n].x_adv = (float)gp[i].x_advance;
+            ++n;
+        }
+        hb_buffer_destroy(buf);
+        return n;
+    }
+
+    /* pre-harfbuzz fallback: per-codepoint metrics + legacy kern table */
+    {
+        const char *p    = utf8;
+        const char *end  = utf8 + len;
+        uint32_t    prev = 0u;
+        int         n    = 0;
+
+        while (p < end && n < max_out)
+        {
+            uint32_t cp   = utf8_next(&p);
+            int      adv  = 0, lsb = 0, kern = 0;
+
+            if (prev != 0u)
+                kern = stbtt_GetCodepointKernAdvance(&cf->info, (int)prev, (int)cp);
+            stbtt_GetCodepointHMetrics(&cf->info, (int)cp, &adv, &lsb);
+            out[n].gid   = (uint32_t)stbtt_FindGlyphIndex(&cf->info, (int)cp);
+            out[n].x_off = 0.0f;
+            out[n].y_off = 0.0f;
+            out[n].x_adv = (float)(adv + kern);
+            ++n;
+            prev = cp;
+        }
+        return n;
+    }
+}
+
+/* Emit one shaped run into grp; returns the advanced pen_x (world units).
+   slant shears outlines horizontally (synthetic italic, as before). */
+static float emit_shaped_run(AnimScene *s, AnimId grp, const CachedFont *cf,
+                             const char *utf8, size_t len,
+                             float pen_x, float base_y, float scale, float slant,
+                             AnimColor color, float stroke_w, const char *tag)
+{
+    ShapedGlyph *gl;
+    int          n, i;
+
+    if (len == 0u)
+        return pen_x;
+    gl = (ShapedGlyph *)malloc(len * sizeof(ShapedGlyph));
+    if (!gl)
+        return pen_x;
+    n = shape_run(cf, utf8, len, gl, (int)len);
+
+    for (i = 0; i < n; ++i)
+    {
+        stbtt_vertex *verts = NULL;
+        int           nverts, k;
+        float         gpx, gpy;
+
+        if (gl[i].gid == 0u)
+        { /* .notdef / unmapped / control: advance only (parity with stb path) */
+            pen_x += gl[i].x_adv * scale;
             continue;
         }
-        if (prev_cp != 0u)
-            pen_x += (float)stbtt_GetCodepointKernAdvance(&cf->info, (int)prev_cp, (int)cp) * scale;
-
-        stbtt_GetCodepointHMetrics(&cf->info, (int)cp, &adv, &lsb);
-        nverts = stbtt_GetCodepointShape(&cf->info, (int)cp, &verts);
-
-        if (nverts > 0 && cp != ' ' && cp != '\t')
+        gpx   = pen_x + gl[i].x_off * scale;
+        gpy   = base_y + gl[i].y_off * scale;
+        nverts = stbtt_GetGlyphShape(&cf->info, (int)gl[i].gid, &verts);
+        if (nverts > 0)
         {
-            bool has_open = false;
-            glyph = anim_vmob_create(s);
-            for (i = 0; i < nverts; ++i)
+            bool   has_open = false;
+            AnimId glyph    = anim_vmob_create(s);
+            for (k = 0; k < nverts; ++k)
             {
-                stbtt_vertex v  = verts[i];
-                float        px = pen_x + (float)v.x * scale;
-                float        py = pen_y + (float)v.y * scale;
+                stbtt_vertex v  = verts[k];
+                float        ly = (float)v.y * scale;
+                float        px = gpx + (float)v.x * scale + slant * ly;
+                float        py = gpy + ly;
 
                 if (v.type == STBTT_vmove)
                 {
@@ -193,30 +281,66 @@ AnimId anim_text(AnimScene *s, const char *font_path, const char *utf8, float wo
                 }
                 else if (v.type == STBTT_vcurve)
                 {
-                    float cx = pen_x + (float)v.cx * scale;
-                    float cy = pen_y + (float)v.cy * scale;
+                    float cy_l = (float)v.cy * scale;
+                    float cx   = gpx + (float)v.cx * scale + slant * cy_l;
+                    float cy   = gpy + cy_l;
                     anim_vmob_quad_to(s, glyph, ANIM_V3(cx, cy, 0.0f), ANIM_V3(px, py, 0.0f));
                 }
                 else if (v.type == STBTT_vcubic)
                 {
-                    float cx1 = pen_x + (float)v.cx * scale;
-                    float cy1 = pen_y + (float)v.cy * scale;
-                    float cx2 = pen_x + (float)v.cx1 * scale;
-                    float cy2 = pen_y + (float)v.cy1 * scale;
-                    anim_vmob_cubic_to(s, glyph, ANIM_V3(cx1, cy1, 0.0f), ANIM_V3(cx2, cy2, 0.0f), ANIM_V3(px, py, 0.0f));
+                    float cy1_l = (float)v.cy * scale, cy2_l = (float)v.cy1 * scale;
+                    float cx1   = gpx + (float)v.cx * scale + slant * cy1_l;
+                    float cx2   = gpx + (float)v.cx1 * scale + slant * cy2_l;
+                    anim_vmob_cubic_to(s, glyph, ANIM_V3(cx1, gpy + cy1_l, 0.0f),
+                                       ANIM_V3(cx2, gpy + cy2_l, 0.0f), ANIM_V3(px, py, 0.0f));
                 }
             }
             if (has_open)
                 anim_vmob_close_subpath(s, glyph);
-            anim_set_fill(s, glyph, ANIM_WHITE, false);
-            anim_set_stroke(s, glyph, ANIM_WHITE, 0.35f, false);
+            anim_set_fill(s, glyph, color, false);
+            anim_set_stroke(s, glyph, color, stroke_w, false);
+            if (tag && tag[0])
+                anim_set_tag(s, glyph, tag);
             anim_add_child(s, grp, glyph);
         }
         if (verts)
             stbtt_FreeShape(&cf->info, verts);
+        pen_x += gl[i].x_adv * scale;
+    }
+    free(gl);
+    return pen_x;
+}
 
-        pen_x  += (float)adv * scale;
-        prev_cp = cp;
+AnimId anim_text(AnimScene *s, const char *font_path, const char *utf8, float world_height)
+{
+    const CachedFont *cf    = load_cached_font(font_path);
+    AnimId            grp   = anim_group(s, NULL, 0u);
+    int               ascent, descent, line_gap;
+    float             scale;
+    float             pen_x = 0.0f;
+    float             pen_y = 0.0f;
+    const char       *p     = utf8 ? utf8 : "";
+
+    if (!cf || !ANIM_ID_VALID(grp))
+        return grp;
+
+    stbtt_GetFontVMetrics(&cf->info, &ascent, &descent, &line_gap);
+    scale = (world_height > 0.0f ? world_height : 0.6f) / (float)MU_MAX(ascent - descent, 1);
+
+    while (*p)
+    {
+        const char *line = p;
+        while (*p && *p != '\n')
+            ++p;
+        pen_x = emit_shaped_run(s, grp, cf, line, (size_t)(p - line),
+                                pen_x, pen_y, scale, 0.0f,
+                                ANIM_WHITE, 0.35f, NULL);
+        if (*p == '\n')
+        {
+            ++p;
+            pen_x = 0.0f;
+            pen_y -= (float)(ascent - descent + line_gap) * scale * 1.2f;
+        }
     }
 
     anim_move_to(s, grp, ANIM_ORIGIN);
@@ -291,6 +415,45 @@ static bool markup_read_attr(const char *tag_s, size_t tag_len, const char *attr
     return false;
 }
 
+/* Growable byte buffer for style runs (shaped as one HarfBuzz buffer each). */
+static char *g_markup_run     = NULL;
+static size_t g_markup_run_cap = 0u;
+
+static void markup_run_push(size_t *run_len, const char *bytes, size_t len)
+{
+    size_t need = *run_len + len;
+    if (need > g_markup_run_cap)
+    {
+        size_t cap    = g_markup_run_cap ? g_markup_run_cap : 256u;
+        char  *grown  = NULL;
+        while (cap < need)
+            cap *= 2u;
+        grown = (char *)realloc(g_markup_run, cap);
+        if (!grown)
+            return; /* OOM: drop the tail rather than crash */
+        g_markup_run     = grown;
+        g_markup_run_cap = cap;
+    }
+    memcpy(g_markup_run + *run_len, bytes, len);
+    *run_len += len;
+}
+
+/* Shape+emit the accumulated run under the current style, then reset it. */
+static void markup_flush(AnimScene *s, AnimId grp, const CachedFont *cf,
+                         size_t *run_len, float *pen_x, float base_y,
+                         const MarkupStyle *st, float base_scale)
+{
+    float scale, slant, sw;
+    if (*run_len == 0u)
+        return;
+    scale = base_scale * st->size_mul;
+    slant = st->italic ? 0.22f : 0.0f;
+    sw    = st->bold ? 1.4f : 0.35f;
+    *pen_x = emit_shaped_run(s, grp, cf, g_markup_run, *run_len,
+                             *pen_x, base_y, scale, slant, st->color, sw, st->tag);
+    *run_len = 0u;
+}
+
 AnimId anim_markup(AnimScene *s, const char *font_path, const char *markup_utf8, float world_height)
 {
     const CachedFont *cf    = load_cached_font(font_path);
@@ -300,10 +463,10 @@ AnimId anim_markup(AnimScene *s, const char *font_path, const char *markup_utf8,
     float             base_scale;
     float             pen_x = 0.0f;
     float             pen_y = 0.0f;
-    uint32_t          prev_cp = 0u;
     const char       *p     = markup_utf8 ? markup_utf8 : "";
     MarkupStyle       stk[16];
     int               sp    = 0;
+    size_t            run_len = 0u;
 
     if (!cf || !ANIM_ID_VALID(grp))
         return grp;
@@ -325,6 +488,9 @@ AnimId anim_markup(AnimScene *s, const char *font_path, const char *markup_utf8,
                 const char *ts   = p + 1;
                 size_t      tlen = (size_t)(gt - ts);
                 bool        is_close = (tlen > 0u && ts[0] == '/');
+                /* flush pending text under the style that was active before the tag */
+                markup_flush(s, grp, cf, &run_len, &pen_x,
+                             pen_y + stk[sp].y_shift, &stk[sp], base_scale);
                 if (is_close)
                 {
                     if (sp > 0)
@@ -393,83 +559,40 @@ AnimId anim_markup(AnimScene *s, const char *font_path, const char *markup_utf8,
             }
         }
 
-        uint32_t cp = 0u;
         if (*p == '&')
         {
+            uint32_t cp = 0u;
             if (strncmp(p, "&lt;", 4u) == 0) { cp = '<'; p += 4; }
             else if (strncmp(p, "&gt;", 4u) == 0) { cp = '>'; p += 4; }
             else if (strncmp(p, "&amp;", 5u) == 0) { cp = '&'; p += 5; }
             else if (strncmp(p, "&quot;", 6u) == 0) { cp = '"'; p += 6; }
             else if (strncmp(p, "&apos;", 6u) == 0) { cp = '\''; p += 6; }
-        }
-        if (cp == 0u)
-            cp = utf8_next(&p);
-
-        if (cp == '\n')
-        {
-            pen_x   = 0.0f;
-            pen_y  -= (float)(ascent - descent + line_gap) * base_scale * 1.25f;
-            prev_cp = 0u;
-            continue;
-        }
-
-        {
-            const MarkupStyle *st = &stk[sp];
-            float scale = base_scale * st->size_mul;
-            float base_y = pen_y + st->y_shift;
-            float slant  = st->italic ? 0.22f : 0.0f;
-            int   adv = 0, lsb = 0, nverts, i;
-            stbtt_vertex *verts = NULL;
-
-            if (prev_cp != 0u)
-                pen_x += (float)stbtt_GetCodepointKernAdvance(&cf->info, (int)prev_cp, (int)cp) * scale;
-            stbtt_GetCodepointHMetrics(&cf->info, (int)cp, &adv, &lsb);
-            nverts = stbtt_GetCodepointShape(&cf->info, (int)cp, &verts);
-
-            if (nverts > 0 && cp != ' ' && cp != '\t')
+            if (cp != 0u)
             {
-                bool   has_open = false;
-                AnimId glyph    = anim_vmob_create(s);
-                for (i = 0; i < nverts; ++i)
-                {
-                    stbtt_vertex v  = verts[i];
-                    float        ly = (float)v.y * scale;
-                    float        px = pen_x + (float)v.x * scale + slant * ly;
-                    float        py = base_y + ly;
-                    if (v.type == STBTT_vmove)
-                    {
-                        if (has_open) anim_vmob_close_subpath(s, glyph);
-                        anim_vmob_begin_subpath(s, glyph, ANIM_V3(px, py, 0.0f));
-                        has_open = true;
-                    }
-                    else if (v.type == STBTT_vline)
-                        anim_vmob_line_to(s, glyph, ANIM_V3(px, py, 0.0f));
-                    else if (v.type == STBTT_vcurve)
-                    {
-                        float cy_l = (float)v.cy * scale;
-                        float cx   = pen_x + (float)v.cx * scale + slant * cy_l;
-                        float cy   = base_y + cy_l;
-                        anim_vmob_quad_to(s, glyph, ANIM_V3(cx, cy, 0.0f), ANIM_V3(px, py, 0.0f));
-                    }
-                    else if (v.type == STBTT_vcubic)
-                    {
-                        float cy1_l = (float)v.cy * scale, cy2_l = (float)v.cy1 * scale;
-                        float cx1 = pen_x + (float)v.cx * scale + slant * cy1_l;
-                        float cx2 = pen_x + (float)v.cx1 * scale + slant * cy2_l;
-                        anim_vmob_cubic_to(s, glyph, ANIM_V3(cx1, base_y + cy1_l, 0.0f), ANIM_V3(cx2, base_y + cy2_l, 0.0f), ANIM_V3(px, py, 0.0f));
-                    }
-                }
-                if (has_open) anim_vmob_close_subpath(s, glyph);
-                anim_set_fill(s, glyph, st->color, false);
-                anim_set_stroke(s, glyph, st->color, st->bold ? 1.4f : 0.35f, false);
-                if (st->tag[0]) anim_set_tag(s, glyph, st->tag);
-                anim_add_child(s, grp, glyph);
+                char eb = (char)cp; /* all supported entities are ASCII */
+                markup_run_push(&run_len, &eb, 1u);
+                continue;
             }
-            if (verts) stbtt_FreeShape(&cf->info, verts);
-            pen_x  += (float)adv * scale;
-            prev_cp = cp;
+        }
+
+        {
+            const char *cs = p;
+            uint32_t    cp = utf8_next(&p);
+
+            if (cp == '\n')
+            {
+                markup_flush(s, grp, cf, &run_len, &pen_x,
+                             pen_y + stk[sp].y_shift, &stk[sp], base_scale);
+                pen_x = 0.0f;
+                pen_y -= (float)(ascent - descent + line_gap) * base_scale * 1.25f;
+                continue;
+            }
+            markup_run_push(&run_len, cs, (size_t)(p - cs));
         }
     }
+
+    markup_flush(s, grp, cf, &run_len, &pen_x,
+                 pen_y + stk[sp].y_shift, &stk[sp], base_scale);
 
     anim_move_to(s, grp, ANIM_ORIGIN);
     return grp;

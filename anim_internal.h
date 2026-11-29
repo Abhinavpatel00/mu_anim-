@@ -196,6 +196,8 @@ struct AnimScene {
     VMobHot      *hot;
     VMobCold     *cold;
     uint32_t      mob_cap;
+    uint32_t      mob_used;   /* high-water mark: slots [0,mob_used) are initialized
+                                 (exact on snapshots; monotone on live scenes) */
 
     AnimCubic    *cubics;
     uint32_t      cubic_count;

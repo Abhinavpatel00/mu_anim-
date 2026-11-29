@@ -129,18 +129,18 @@ AnimColor anim_color_lerp_oklab(AnimColor a, AnimColor b, float t);
 
 typedef enum AnimRateKind {
     ANIM_RATE_LINEAR = 0,
-    ANIM_RATE_SMOOTH,
-    ANIM_RATE_DOUBLE_SMOOTH,
-    ANIM_RATE_RUSH_INTO,
-    ANIM_RATE_RUSH_FROM,
-    ANIM_RATE_THERE_AND_BACK,
-    ANIM_RATE_THERE_AND_BACK_PAUSE,
-    ANIM_RATE_WIGGLE,
-    ANIM_RATE_LINGERING,
-    ANIM_RATE_RUNNING_START,
-    ANIM_RATE_EASE_OUT_BACK,
-    ANIM_RATE_EASE_IN_OUT_CUBIC,
-    ANIM_RATE_SPRING
+    ANIM_RATE_SMOOTH = 1,
+    ANIM_RATE_DOUBLE_SMOOTH = 2,
+    ANIM_RATE_RUSH_INTO = 3,
+    ANIM_RATE_RUSH_FROM = 4,
+    ANIM_RATE_THERE_AND_BACK = 5,
+    ANIM_RATE_THERE_AND_BACK_PAUSE = 6,
+    ANIM_RATE_WIGGLE = 7,
+    ANIM_RATE_LINGERING = 8,
+    ANIM_RATE_RUNNING_START = 9,
+    ANIM_RATE_EASE_OUT_BACK = 10,
+    ANIM_RATE_EASE_IN_OUT_CUBIC = 11,
+    ANIM_RATE_SPRING = 12
 } AnimRateKind;
 
 typedef float (*AnimRateFn)(float t, void *user);
@@ -832,9 +832,15 @@ typedef enum AnimResolutionPreset {
 } AnimResolutionPreset;
 
 typedef enum AnimToneMapKind {
-    ANIM_TONEMAP_SOFT = 0,
-    ANIM_TONEMAP_ACES,
-    ANIM_TONEMAP_AGX
+    ANIM_TONEMAP_SOFT      = 0,
+    ANIM_TONEMAP_ACES      = 1,
+    ANIM_TONEMAP_AGX       = 2,
+    ANIM_TONEMAP_REINHARD  = 3,
+    ANIM_TONEMAP_HABLE     = 4,
+    ANIM_TONEMAP_NEUTRAL   = 5,
+    ANIM_TONEMAP_UCHIMURA  = 6,
+    ANIM_TONEMAP_ACES_FULL = 7, /* Stephen Hill full ACES RRT+ODT fit */
+    ANIM_TONEMAP_NONE      = 8  /* pass-through; saturate() at sRGB encode only */
 } AnimToneMapKind;
 
 typedef struct AnimRenderOpts {

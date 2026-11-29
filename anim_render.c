@@ -458,6 +458,7 @@ AnimRenderOpts anim_render_opts_default(uint32_t width, uint32_t height)
         .bloom_knee          = 0.45f,
         .exposure            = 1.0f,
         .saturation          = 1.02f,
+        .tonemap             = ANIM_TONEMAP_SOFT,
         .vignette_radius     = 0.0f,
         .dof_aperture_px     = 0.0f,
         .dof_focus_dist      = 8.0f,

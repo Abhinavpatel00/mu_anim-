@@ -777,6 +777,30 @@ float4 fs_composite(ScreenVaryings i) : SV_Target0
     {
         rgb = mu_tonemap_agx(rgb);
     }
+    else if (tm_mode == 3)
+    {
+        rgb = mu_tonemap_reinhard(rgb);
+    }
+    else if (tm_mode == 4)
+    {
+        rgb = mu_tonemap_hable(rgb);
+    }
+    else if (tm_mode == 5)
+    {
+        rgb = mu_tonemap_neutral(rgb);
+    }
+    else if (tm_mode == 6)
+    {
+        rgb = mu_tonemap_uchimura(rgb);
+    }
+    else if (tm_mode == 7)
+    {
+        rgb = mu_tonemap_aces(rgb);
+    }
+    else if (tm_mode == 8)
+    {
+        /* none: pass through; saturate() at the sRGB encode clamps */
+    }
     else
     {
         float peak = max(rgb.r, max(rgb.g, rgb.b));

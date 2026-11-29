@@ -5,6 +5,7 @@
 #include "../third_party/mu_new/vk.h"
 #include "../anim.h"
 #include "../anim_script.h"
+#include "../anim_internal.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -979,6 +980,24 @@ int main(void)
                 if (!ok) fprintf(stderr, "DSL TEST ERROR: %s\n", anim_script_error(sc));
                 CHECK(fabsf(anim_timeline_duration(tl5) - 2.3f) < 1e-3f, "DSL timeline duration == 2.3s");
                 CHECK(sopts.render.fps == 30u && sopts.render.tonemap == ANIM_TONEMAP_AGX, "DSL scene {} options parsed");
+                {
+                    AnimScript *tms = anim_script_create();
+                    AnimScene   *tss = anim_scene_create();
+                    AnimTimeline *ttl = anim_timeline_create();
+                    AnimScriptOpts to;
+                    bool tok = anim_script_exec_string(tms, tss, ttl, "scene { tonemap: \"reinhard\" }\n", "tm_str.anim", &to);
+                    CHECK(tok && to.render.tonemap == ANIM_TONEMAP_REINHARD, "DSL tonemap string name parsed");
+                    if (!tok) fprintf(stderr, "DSL TM ERROR: %s\n", anim_script_error(tms));
+                    tok = anim_script_exec_string(tms, tss, ttl, "scene { tonemap: hable }\n", "tm_ident.anim", &to);
+                    CHECK(tok && to.render.tonemap == ANIM_TONEMAP_HABLE, "DSL tonemap ident name parsed");
+                    tok = anim_script_exec_string(tms, tss, ttl, "scene { tonemap: 5 }\n", "tm_num.anim", &to);
+                    CHECK(tok && to.render.tonemap == ANIM_TONEMAP_NEUTRAL, "DSL tonemap numeric parsed");
+                    tok = anim_script_exec_string(tms, tss, ttl, "scene { tonemap: \"banana\" }\n", "tm_bad.anim", &to);
+                    CHECK(!tok && anim_script_error(tms)[0] != '\0', "DSL rejects unknown tonemap name");
+                    anim_script_destroy(tms);
+                    anim_timeline_destroy(ttl);
+                    anim_scene_destroy(tss);
+                }
                 CHECK(anim_scene_viewport_count(s5) == 1u, "DSL viewport created");
 
                 x0_trk = anim_script_get_tracker(sc, "x0");

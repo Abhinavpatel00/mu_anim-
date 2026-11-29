@@ -259,6 +259,12 @@ static void vmob_reset_slot(VMobHot *h, VMobCold *c, uint32_t gen)
     h->opacity      = 1.0f;
     h->trim_start   = 0.0f;
     h->trim_end     = 1.0f;
+    /* Style enums are chosen explicitly, never by memset(0): round caps/joins
+     * suit motion graphics; call anim_set_cap_join() (DSL cap_join()) for
+     * butt/miter technical diagrams. */
+    c->cap       = ANIM_CAP_ROUND;
+    c->join      = ANIM_JOIN_ROUND;
+    c->fill_rule = ANIM_FILL_NONZERO;
 }
 
 AnimScene *anim_scene_create(void)
@@ -635,7 +641,9 @@ void anim__ensure_surf_idx_cap(AnimScene *s, uint32_t add)
 
 VMobHot *anim__hot(AnimScene *s, AnimId id)
 {
-    if (!ANIM_ID_VALID(id) || id.index >= s->mob_cap)
+    /* Bound by mob_used (high-water of initialized slots): snapshots only
+       copy [0, mob_used), so reading beyond it would touch malloc garbage. */
+    if (!ANIM_ID_VALID(id) || id.index >= s->mob_used)
         return NULL;
     if (!s->hot[id.index].alive || s->hot[id.index].gen != id.gen)
         return NULL;
@@ -644,7 +652,7 @@ VMobHot *anim__hot(AnimScene *s, AnimId id)
 
 const VMobHot *anim__hot_const(const AnimScene *s, AnimId id)
 {
-    if (!ANIM_ID_VALID(id) || id.index >= s->mob_cap)
+    if (!ANIM_ID_VALID(id) || id.index >= s->mob_used)
         return NULL;
     if (!s->hot[id.index].alive || s->hot[id.index].gen != id.gen)
         return NULL;
@@ -670,6 +678,8 @@ AnimId anim_vmob_create(AnimScene *s)
     if (gen == 0u)
         gen = 1u;
     vmob_reset_slot(&s->hot[idx], &s->cold[idx], gen);
+    if (idx + 1u > s->mob_used)
+        s->mob_used = idx + 1u; /* high-water: all walkers bound by this */
     return (AnimId){ idx, gen };
 }
 
@@ -1948,7 +1958,7 @@ AnimId anim_find_by_tag(const AnimScene *s, AnimId root, const char *tag)
         }
         return ANIM_ID_NIL;
     }
-    for (c = 1u; c < s->mob_cap; ++c)
+    for (c = 1u; c < s->mob_used; ++c)
     {
         if (s->hot[c].alive && strcmp(s->cold[c].tag, tag) == 0)
             return (AnimId){ c, s->hot[c].gen };
@@ -1999,14 +2009,14 @@ static void sync_node_mat(AnimScene *s, uint32_t idx)
     uint32_t c;
 
     mu_mat4_trs(local, t, h->rot_quat, sc);
-    if (h->parent != 0u)
+    if (h->parent != 0u && h->parent < s->mob_used)
         mu_mat4_mul(s->hot[h->parent].world_mat, local, h->world_mat);
     else
         memcpy(h->world_mat, local, sizeof local);
     h->mat_dirty = false;
 
     c = h->first_child;
-    while (c != 0u)
+    while (c != 0u && c < s->mob_used)
     {
         sync_node_mat(s, c);
         c = s->hot[c].next_sibling;
@@ -2017,7 +2027,11 @@ void anim__sync_world_mats(AnimScene *s)
 {
     uint32_t i;
 
-    for (i = 1u; i < s->mob_cap; ++i)
+    /* mob_used is a high-water mark over every initialized slot (maintained
+       by anim_vmob_create, snapshot clone and restore).  Snapshots only copy
+       [0, mob_used); the malloc'd tail beyond it is uninitialized, so this
+       walk must be bounded by mob_used rather than mob_cap. */
+    for (i = 1u; i < s->mob_used; ++i)
     {
         if (s->hot[i].alive && s->hot[i].parent == 0u)
             sync_node_mat(s, i);
@@ -3883,8 +3897,16 @@ void anim_add_updater(AnimScene *s, AnimId target, AnimUpdaterFn fn, void *user,
     UpdaterEntry *u;
     uint32_t      i;
 
-    if (!ANIM_ID_VALID(target) || !fn || s->updater_count >= ANIM_MAX_UPDATERS)
+    if (!ANIM_ID_VALID(target) || !fn)
         return;
+    if (s->updater_count >= ANIM_MAX_UPDATERS)
+    {
+        /* Fail loudly instead of silently dropping the registration. */
+        anim__set_error("anim_add_updater: scene updater table full (ANIM_MAX_UPDATERS=%d)",
+                        (int)ANIM_MAX_UPDATERS);
+        log_error("anim: exceeded ANIM_MAX_UPDATERS (%d)", (int)ANIM_MAX_UPDATERS);
+        return;
+    }
     u                    = &s->updaters[s->updater_count++];
     memset(u, 0, sizeof *u);
     u->active            = true;
@@ -4349,13 +4371,29 @@ void anim__morph_vmob(AnimScene *s, AnimId dst_id, const AnimScene *snap_a, Anim
 AnimScene *anim__snapshot_clone(const AnimScene *src)
 {
     AnimScene *dst = (AnimScene *)calloc(1, sizeof *dst);
+    uint32_t   used = 0u;
+    uint32_t   i;
 
     MU_ASSERT(dst != NULL);
-    dst->mob_cap = src->mob_cap;
-    dst->hot     = (VMobHot *)malloc((size_t)src->mob_cap * sizeof *dst->hot);
-    dst->cold    = (VMobCold *)malloc((size_t)src->mob_cap * sizeof *dst->cold);
-    memcpy(dst->hot, src->hot, (size_t)src->mob_cap * sizeof *dst->hot);
-    memcpy(dst->cold, src->cold, (size_t)src->mob_cap * sizeof *dst->cold);
+    /* Only slots up to the highest alive mobject can ever be read back from
+       this snapshot.  Copying the full ANIM_MAX_MOBS-sized slot arrays costs
+       ~18 MB per snapshot, which explodes to gigabytes across a long timeline;
+       the untouched tail of the freshly mmap'd malloc block is never faulted in.
+       Scan bounded by src->mob_used: alive slots always live below the
+       high-water mark, and on a snapshot src the tail beyond it is malloc
+       garbage that must never be read. */
+    for (i = 0u; i < src->mob_used; ++i)
+        if (src->hot[i].alive)
+            used = i + 1u;
+    dst->mob_cap  = src->mob_cap;
+    dst->mob_used = used;
+    dst->hot      = (VMobHot *)malloc((size_t)src->mob_cap * sizeof *dst->hot);
+    dst->cold     = (VMobCold *)malloc((size_t)src->mob_cap * sizeof *dst->cold);
+    if (used > 0u)
+    {
+        memcpy(dst->hot, src->hot, (size_t)used * sizeof *dst->hot);
+        memcpy(dst->cold, src->cold, (size_t)used * sizeof *dst->cold);
+    }
 
     dst->cubic_count = src->cubic_count;
     dst->cubic_cap   = MU_MAX(src->cubic_count, 1u);
@@ -4435,9 +4473,31 @@ AnimScene *anim__snapshot_clone(const AnimScene *src)
 
 void anim__snapshot_restore(AnimScene *dst, const AnimScene *snap)
 {
+    uint32_t used;
+    uint32_t i;
+
     MU_ASSERT(dst->mob_cap == snap->mob_cap);
-    memcpy(dst->hot, snap->hot, (size_t)snap->mob_cap * sizeof *dst->hot);
-    memcpy(dst->cold, snap->cold, (size_t)snap->mob_cap * sizeof *dst->cold);
+    used = snap->mob_used;
+    if (used > dst->mob_cap)
+        used = dst->mob_cap;
+    /* Live scenes keep mob_used as a high-water mark over every slot that has
+       ever been initialized; snapshots set it exactly at clone time.  Every
+       walker (sync/find/render) is bounded by it, so the malloc'd tail of a
+       snapshot beyond `used` is never touched. */
+    if (used > dst->mob_used)
+        dst->mob_used = used;
+    memcpy(dst->hot, snap->hot, (size_t)used * sizeof *dst->hot);
+    memcpy(dst->cold, snap->cold, (size_t)used * sizeof *dst->cold);
+    /* Mobjects allocated after this snapshot was taken no longer exist. */
+    for (i = used; i < dst->mob_cap; ++i)
+    {
+        if (dst->hot[i].alive)
+        {
+            dst->hot[i].alive    = false;
+            dst->hot[i].in_scene = false;
+            dst->hot[i].visible  = false;
+        }
+    }
 
     if (snap->mob_pool.count > dst->mob_pool.capacity)
     {
@@ -6606,9 +6666,13 @@ static void eval_step_ex(AnimScene *s, const TimelineStep *step, float raw_u, bo
                 }
                 else
                 {
+                    /* lu >= 0.72: the branch-1 fill ramp already completed at
+                       (0.72-0.35)/0.37 == 1.0.  Hold the original alpha instead of
+                       restarting a second ramp (which popped fill 100% -> 44% in one
+                       frame at lu=0.72, then faded back up). */
                     h->trim_start   = 0.0f;
                     h->trim_end     = 1.0f;
-                    h->fill_color.a = orig->fill_color.a * MU_CLAMP((lu - 0.50f) / 0.50f, 0.0f, 1.0f);
+                    h->fill_color.a = orig->fill_color.a;
                 }
                 if (sp->kind == ANIM_KIND_DRAW_BORDER_THEN_FILL)
                 {

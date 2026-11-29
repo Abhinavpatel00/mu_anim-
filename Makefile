@@ -2,10 +2,12 @@ CC      ?= cc
 AR      ?= ar
 PREFIX  ?= /usr/local
 CFLAGS  ?= -O2 -g
-WARN    := -std=c11 -Wall -Wextra -Werror -fno-strict-aliasing
+WARN    := -std=c11 -Wall -Wextra -Werror -fno-strict-aliasing -D_DEFAULT_SOURCE
 MU_NEW  := third_party/mugfx/desktop
-INCLUDE := -I$(MU_NEW)/external/vulkan/include -I$(MU_NEW) -I.
-LIBS    := -lm -ldl -lpthread
+HB_CFLAGS := $(shell pkg-config --cflags harfbuzz 2>/dev/null || echo -I/usr/include/harfbuzz)
+HB_LIBS   := $(shell pkg-config --libs harfbuzz 2>/dev/null || echo -lharfbuzz)
+INCLUDE := -I$(MU_NEW)/external/vulkan/include -I$(MU_NEW) -I. $(HB_CFLAGS)
+LIBS    := -lm -ldl -lpthread $(HB_LIBS)
 DEPEND  := -MMD -MP
 
 GLFW_SRC := context init input monitor platform vulkan window egl_context osmesa_context \

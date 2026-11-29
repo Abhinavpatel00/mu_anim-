@@ -39,7 +39,7 @@ Writing animations directly against `anim.h` currently takes ~350–700 lines of
 | **Physics & CS Toolkits** | `phys_step_rk4`, `phys_trajectory`, `phys_spring`, `phys_pendulum`, `phys_free_body`, `phys_wave`, `phys_charge`, `phys_field_lines`, `phys_lens`, `phys_ray_bundle`; `cs_array`, `cs_bar_chart`, `cs_swap_mobs`, `cs_linked_list`, `cs_stack_queue`, `cs_binary_tree`, `cs_fsm`, `cs_logic_gate`, `cs_bit_register`, `cs_neural_net` |
 | **Transforms & Styling** | `move_to`, `shift`, `next_to`, `align_to`, `arrange`, `scale`, `rotate`, `set_fill`, `set_stroke`, `set_gradient`, `set_dash`, `set_glow`, `set_shadow`, `set_clip_rect`, `set_opacity` |
 | **Animations** | `create`, `uncreate`, `write`, `unwrite`, `draw_border_then_fill`, `fade_in`, `fade_out`, `grow_from_center`, `grow_from_edge`, `grow_arrow`, `spin_in`, `shrink_to_center`, `indicate`, `circumscribe`, `passing_flash`, `wiggle`, `flash`, `focus_on`, `broadcast`, `transform`, `replacement_transform`, `transform_matching_tex`, `follow_path`, `move_arc`, `apply_warp`, `homotopy`, `apply_wave`, `type_with_cursor`, `show_increasing_subsets` |
-| **Scheduling & Post-FX** | `play`, `play_at`, `play_lagged`, `play_sequence`, `wait`, 14 rate functions (including `spring` & cubic Bézier), `tonemap` (`soft`/`aces`/`agx`), `bloom`, `aberration_px`, `grain_amount`, `motion_blur_samples` |
+| **Scheduling & Post-FX** | `play`, `play_at`, `play_lagged`, `play_sequence`, `wait`, 14 rate functions (including `spring` & cubic Bézier), `tonemap` (`soft`/`aces`/`agx`/`reinhard`/`hable`/`neutral`/`uchimura`/`aces_full`/`none`, by name or enum number; default `agx`), `bloom`, `aberration_px`, `grain_amount`, `motion_blur_samples` |
 
 ---
 

@@ -1,0 +1,263 @@
+// Linear Algebra Is Beautiful — 3Blue1Brown edition (.anim v2)
+// Flat black, Computer Modern serif, manim palette: yellow vectors, green i-hat, red j-hat.
+// Render: ./anim_dsl examples/linear_algebra_beautiful.anim --video la.mp4 --fps 30
+
+scene { bg: #000000, tonemap: soft, fps: 30, blur: 0 }
+
+SERIF = "/usr/share/fonts/truetype/cmu/cmunrm.ttf"
+YEL   = #FFFF00
+GRN   = #83C167
+RED   = #FC6255
+BLU   = #58C4DD
+GREY  = #C8C8C8
+
+// ========================================================================
+// Act 0 - Title
+// ========================================================================
+
+title = text("Linear Algebra is Beautiful", 0.82, font: SERIF).pos(0, 0.5).fill(WHITE)
+sub   = text("vectors   span   transformations   eigen   composition", 0.34, font: SERIF).pos(0, -0.5).fill(GREY)
+
+play(1.6s) { write(title); fade_in(sub) }
+~1.7
+play(1.0s) { fade_out(title, sub) }
+~0.4
+
+// ========================================================================
+// Act 1 - A vector is an arrow
+// ========================================================================
+
+act1   = text("Vectors", 0.5, font: SERIF).pos(0, 2.85).fill(WHITE)
+ax1    = axes(x: -3..3:1, y: -2..2:1, size: (6, 4), ticks: false, tips: false, grid: false)
+v1     = arrow((0, 0), (2, 1)).color(YEL).stroke(2.8)
+vd     = dot(pos: (2, 1), r: 0.11).fill(YEL)
+vtxt   = tex(`mat(delim: "[", 2; 1)`, size: 0.6).pos(3.8, 0.9).color(YEL)
+note1  = text("A vector is a direction and a length - an arrow you can add and scale.", 0.36, font: SERIF).pos(0, -2.75).fill(WHITE)
+
+play(1.3s) { write(act1); fade_in(ax1) }
+~0.4
+play(1.2s) { grow_arrow(v1); grow(vd); write(vtxt) }
+~0.6
+play(1.2s) { fade_in(note1) }
+~1.6
+play(1.0s) { fade_out(act1, ax1, v1, vd, vtxt, note1) }
+~0.4
+
+// ========================================================================
+// Act 2 - Span: linear combinations roam the plane
+// ========================================================================
+
+act2   = text("Span", 0.5, font: SERIF).pos(0, 2.85).fill(WHITE)
+ax2    = axes(x: -3..3:1, y: -2..2:1, size: (6, 4), ticks: false, tips: false, grid: false)
+u2     = arrow((0, 0), (1.6, 0.7)).color(YEL).stroke(2.6)
+w2     = arrow((0, 0), (-0.8, 1.5)).color(BLU).stroke(2.6)
+ulbl   = $u$.scale(0.6).pos(1.9, 0.95).color(YEL)
+wlbl   = $w$.scale(0.6).pos(-1.15, 1.75).color(BLU)
+
+th2    := 0.0
+c1     := 1.15 * sin(2.3 * th2)
+c2     := 1.15 * sin(1.7 * th2 + 0.9)
+p2     := (c1 * 1.6 - c2 * 0.8, c1 * 0.7 + c2 * 1.5)
+roam   = dot(pos: p2, r: 0.1).fill(WHITE)
+trail2 = traced_path(roam, WHITE, 2.2, 240)
+eq2    = tex(`c_1 bold(u) + c_2 bold(w)`, size: 0.5).pos(4.3, 1.5).color(WHITE)
+note2  = text("Scale two vectors, add them - that is all linear algebra ever does.", 0.36, font: SERIF).pos(0, -2.75).fill(WHITE)
+
+play(1.3s) { write(act2); fade_in(ax2) }
+~0.4
+play(1.2s) { grow_arrow(u2, w2); write(ulbl, wlbl) }
+~0.5
+play(1.0s) { grow(roam); show(trail2) }
+~0.3
+play(6.0s, linear) { th2 -> 12.5 }
+~0.3
+play(1.3s) { write(eq2); fade_in(note2) }
+~1.8
+play(1.0s) { fade_out(act2, ax2, u2, w2, ulbl, wlbl, roam, trail2, eq2, note2) }
+~0.4
+
+// ========================================================================
+// Act 3 - Matrices move space; columns are images of the basis
+// ========================================================================
+
+act3   = text("Matrices move space", 0.5, font: SERIF).pos(0, 2.85).fill(WHITE)
+ax3    = axes(x: -3..3:1, y: -2..2:1, size: (6, 4), ticks: false, tips: false, grid: true)
+
+tm     := 0.0
+itip   := (1 + tm * 0.4, tm * 0.3)
+jtip   := (tm * 0.9, 1 + tm * 0.1)
+vtip   := (2 + tm * 1.7, 1 + tm * 0.7)
+i3     = arrow((0, 0), itip).color(GRN).stroke(2.6)
+j3     = arrow((0, 0), jtip).color(RED).stroke(2.6)
+v3     = arrow((0, 0), vtip).color(YEL).stroke(2.8)
+ilbl   = $hat(bold(i))$.scale(0.55).pos(itip + (0.16, 0.2)).color(GRN)
+jlbl   = $hat(bold(j))$.scale(0.55).pos(jtip + (0.2, 0.1)).color(RED)
+
+A_txt  = tex(`A = mat(delim: "[", 1.4, 0.9; 0.3, 1.1)`, size: 0.56).pos(4.35, 1.6).color(WHITE)
+Av_txt = tex(`A bold(v) = mat(delim: "[", 3.7; 1.7)`, size: 0.46).pos(4.35, 0.45).color(YEL)
+cap3   = text("A matrix moves every point at once - its columns are where the basis arrows land.", 0.34, font: SERIF).pos(0, 2.32).fill(GREY)
+
+play(1.3s) { write(act3); fade_in(ax3) }
+~0.4
+play(1.3s) { write(A_txt); grow_arrow(i3, j3); write(ilbl, jlbl) }
+~0.6
+play(3.2s, rate: smooth) { apply_matrix(ax3, (1.4, 0.3, 0, 0, 0.9, 1.1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)); tm -> 1.0; grow_arrow(v3) }
+~0.5
+play(1.4s) { write(Av_txt); fade_in(cap3) }
+~2.0
+play(1.0s) { fade_out(act3, i3, j3, v3, ilbl, jlbl, A_txt, Av_txt, cap3) }
+~0.5
+
+// ========================================================================
+// Act 4 - Determinant = area scale factor
+// ========================================================================
+
+act4   = text("Determinant = area", 0.5, font: SERIF).pos(0, 2.85).fill(WHITE)
+sq     = rect(1, 1).pos(0.5, 0.5).fill(#58C4DD66).stroke(BLU, 2.0)
+tm4    := 0.0
+area_n = decimal(1 + tm4 * 0.56, 2, 1.1).pos(4.6, 1.35).fill(YEL)
+area_l = text("area", 0.38, font: SERIF).pos(4.6, 0.6).fill(GREY)
+det_t  = tex(`det(A) = 1.4 times 1.1 - 0.9 times 0.3 = 1.56`, size: 0.38).pos(0, -2.6).color(WHITE)
+cap4   = text("det(A) is how much A scales area - its sign tells you if space flipped.", 0.34, font: SERIF).pos(0, 2.32).fill(GREY)
+
+play(1.3s) { write(act4); grow(sq) }
+~0.5
+play(3.0s, rate: smooth) { apply_matrix(sq, (1.4, 0.3, 0, 0, 0.9, 1.1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)); tm4 -> 1.0 }
+~0.5
+play(1.4s) { write(det_t); grow(area_n); fade_in(area_l); fade_in(cap4) }
+~2.2
+play(1.0s) { fade_out(act4, ax3, sq, area_n, area_l, det_t, cap4) }
+~0.5
+
+// ========================================================================
+// Act 5 - Eigenvectors: circles become ellipses
+// ========================================================================
+
+act5   = text("Eigenvectors: directions that don't turn", 0.42, font: SERIF).pos(0, 2.9).fill(WHITE)
+ax5    = axes(x: -2.5..2.5:1, y: -2.5..2.5:1, size: (5, 5), ticks: false, tips: false, grid: true)
+circ5  = circle(1.0).stroke(YEL, 1.8)
+
+th5    := 0.0
+b5     := (2 * cos(th5) + sin(th5), cos(th5) + 2 * sin(th5))
+out5   = dot(pos: b5, r: 0.1).fill(WHITE)
+trail5 = traced_path(out5, YEL, 2.4, 260)
+
+ev1    = arrow((0, 0), (1.55, 1.55)).color(GRN).stroke(2.8)
+ev2    = arrow((0, 0), (1.5, -1.5)).color(BLU).stroke(2.8)
+evl1   = $lambda = 3$.scale(0.56).pos(2.05, 1.98).color(GRN)
+evl2   = $lambda = 1$.scale(0.56).pos(2.05, -1.88).color(BLU)
+
+B_txt  = tex(`B = mat(delim: "[", 2, 1; 1, 2)`, size: 0.56).pos(4.2, 1.7).color(WHITE)
+eig_t  = tex(`B bold(v) = lambda bold(v)`, size: 0.4).pos(4.2, 0.55).color(WHITE)
+cap5   = text("B turns a circle into an ellipse - the eigen-directions are its axes.", 0.34, font: SERIF).pos(0, -2.85).fill(GREY)
+
+play(1.4s) { write(act5); fade_in(ax5) }
+~0.4
+play(1.2s) { create(circ5); write(B_txt) }
+~0.5
+play(1.0s) { grow(out5); show(trail5) }
+~0.3
+play(5.5s, linear) { apply_matrix(circ5, (2, 1, 0, 0, 1, 2, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)); th5 -> 6.2832 }
+~0.5
+play(1.5s) { grow_arrow(ev1, ev2); write(evl1, evl2) }
+~0.5
+play(1.5s) { write(eig_t); fade_in(cap5) }
+~2.0
+play(1.0s) { fade_out(act5, ax5, circ5, out5, trail5, ev1, ev2, evl1, evl2, B_txt, eig_t, cap5) }
+~0.5
+
+// ========================================================================
+// Act 6 - Dot product and projection
+// ========================================================================
+
+act6   = text("Dot product & projection", 0.46, font: SERIF).pos(0, 2.85).fill(WHITE)
+ax6    = axes(x: -3..3:1, y: -2..2:1, size: (6, 4), ticks: false, tips: false, grid: false)
+vv     = arrow((0, 0), (2.6, 1.2)).color(YEL).stroke(2.8)
+ww     = arrow((0, 0), (1.6, 2.4)).color(BLU).stroke(2.8)
+vlbl   = $bold(v)$.scale(0.6).pos(2.95, 1.0).color(YEL)
+wlbl   = $bold(w)$.scale(0.6).pos(0.45, 2.0).color(BLU)
+
+tp     := 0.0
+pj     := (tp * 1.354, tp * 2.031)
+proj_a = arrow((0, 0), pj).color(GRN).stroke(2.8)
+shadow = line((2.6, 1.2), pj).stroke(#AAAAAA, 1.4)
+pjdot  = dot(pos: pj, r: 0.09).fill(GRN)
+perp   = right_angle((1.52, 1.92), (1.354, 2.031), (1.465, 2.197)).stroke(WHITE, 1.6)
+arc6   = arc(1.35, 0.433, 0.983).stroke(WHITE, 1.8)
+th_lbl = $theta$.scale(0.6).pos(1.05, 0.88).color(WHITE)
+proj_l = text("projection", 0.32, font: SERIF).pos(2.5, 1.95).fill(GRN)
+
+eq_dot = tex(`bold(v) dot bold(w) = norm(bold(v)) norm(bold(w)) cos(theta)`, size: 0.36).pos(0, -2.25).color(WHITE)
+eq_prj = tex(`"proj" = (bold(v) dot bold(w)) / (bold(w) dot bold(w)) bold(w)`, size: 0.34).pos(0, -2.75).color(GRN)
+cap6   = text("The dot product measures alignment; projection is a shadow.", 0.34, font: SERIF).pos(0, 2.32).fill(GREY)
+
+play(1.3s) { write(act6); fade_in(ax6) }
+~0.4
+play(1.3s) { grow_arrow(vv, ww); write(vlbl, wlbl) }
+~0.5
+play(2.6s, rate: smooth) { grow_arrow(proj_a); create(shadow); grow(pjdot); tp -> 1.0 }
+~0.5
+play(1.3s) { create(perp, arc6); write(th_lbl); fade_in(proj_l) }
+~0.6
+play(1.4s) { write(eq_dot); fade_in(cap6) }
+~1.7
+play(1.4s) { fade_out(eq_dot); write(eq_prj) }
+~1.8
+play(1.0s) { fade_out(act6, ax6, vv, ww, vlbl, wlbl, proj_a, shadow, pjdot, perp, arc6, th_lbl, proj_l, eq_prj, cap6) }
+~0.5
+
+// ========================================================================
+// Act 7 - Composition = multiplication; order matters
+// ========================================================================
+
+act7   = text("Composition = multiplication", 0.5, font: SERIF).pos(0, 2.85).fill(WHITE)
+t1     = polygon([(0, 0), (1.5, 0), (0, 2.0)]).fill(#58C4DD88).stroke(BLU, 2.0)
+lbl_sR = tex(`S R = mat(delim: "[", 0, -2; 1, 0)`, size: 0.46).pos(-3.4, -2.7).color(WHITE)
+
+play(1.3s) { write(act7) }
+~0.4
+play(1.2s) { grow(t1) }
+~0.5
+play(2.8s, rate: smooth) { apply_matrix(t1, (0, 1, 0, 0, -2, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)) }
+~0.5
+play(1.5s) { shift(t1, (-1.7, -0.7)); write(lbl_sR) }
+~0.7
+
+t2     = polygon([(0, 0), (1.5, 0), (0, 2.0)]).fill(#58C4DD88).stroke(BLU, 2.2)
+lbl_rs = tex(`R S = mat(delim: "[", 0, -1; 2, 0)`, size: 0.46).pos(3.4, -2.7).color(WHITE)
+
+play(1.2s) { grow(t2) }
+~0.5
+play(2.8s, rate: smooth) { apply_matrix(t2, (0, 2, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)) }
+~0.5
+play(1.5s) { shift(t2, (3.4, -1.3)); write(lbl_rs) }
+~0.8
+
+neq    = tex(`S R != R S`, size: 0.6).pos(0, 2.3).color(YEL)
+play(1.3s) { write(neq) }
+~2.0
+play(1.0s) { fade_out(act7, t1, t2, lbl_sR, lbl_rs, neq) }
+~0.5
+
+// ========================================================================
+// Act 8 - Finale
+// ========================================================================
+
+fin1   = text("Every matrix is a rotation, a stretch, and a rotation.", 0.48, font: SERIF).pos(0, 1.75).fill(WHITE)
+svd    = tex(`A = U Sigma V^T`, size: 0.9).pos(0, 0.55).color(BLU)
+fin2   = text("Solve systems. Find hidden directions. Compress the world.", 0.38, font: SERIF).pos(0, -0.6).fill(GREY)
+fin3   = text("That is why linear algebra is beautiful.", 0.44, font: SERIF).pos(0, -1.6).fill(YEL)
+
+play(1.6s) { write(fin1); write(svd) }
+~0.9
+play(1.5s) { write(fin2); fade_in(fin3) }
+~2.4
+play(1.2s) { fade_out(fin1, svd, fin2, fin3) }
+~0.6
+
+logo   = text("mu_anim", 0.75, font: SERIF).pos(0, 0.35).fill(WHITE)
+lsub   = text("github.com/Abhinavpatel00/mu_anim", 0.32, font: SERIF).pos(0, -0.55).fill(GREY)
+
+play(1.4s) { write(logo); fade_in(lsub) }
+~1.6
+play(1.0s) { fade_out(logo, lsub) }

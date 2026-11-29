@@ -918,16 +918,24 @@ static Expr *parse_primary(AnimScript *sc)
     if (t.kind == TOK_LBRACK)
     {
         Expr  *e    = new_expr(sc, EX_LIST, t.line);
-        Expr **buf  = (Expr **)sc_alloc(sc, 128u * sizeof *buf);
+        uint32_t cap = 128u;
+        Expr **buf  = (Expr **)sc_alloc(sc, cap * sizeof *buf);
         uint32_t cnt = 0u;
         advance(sc);
         skip_nl(sc);
         while (peek(sc).kind != TOK_RBRACK && peek(sc).kind != TOK_EOF && !sc->has_error)
         {
-            if (cnt < 128u)
-                buf[cnt++] = parse_expr(sc);
-            else
-                (void)parse_expr(sc);
+            if (cnt == cap)
+            {
+                /* Arena-backed growth: the old buffer stays owned by the script
+                   and is freed with it; lists may exceed the old 128 cap. */
+                uint32_t new_cap = cap * 2u;
+                Expr **new_buf   = (Expr **)sc_alloc(sc, new_cap * sizeof *new_buf);
+                for (uint32_t k = 0u; k < cnt; ++k) new_buf[k] = buf[k];
+                buf = new_buf;
+                cap = new_cap;
+            }
+            buf[cnt++] = parse_expr(sc);
             skip_nl(sc);
             if (!match(sc, TOK_COMMA))
                 break;
@@ -2461,31 +2469,51 @@ static Val eval_builtin(AnimScript *sc, const char *name, const Expr *const *raw
         return val_mob(anim_vmob_clone(s, as_mob(args[0])));
     if (str_eq(name, "group"))
     {
-        AnimId buf[128];
-        uint32_t n = 0u;
-        for (uint32_t i = 0u; i < ac && n < 128u; ++i)
+        /* Pre-count the mobs so multi-arg groups are never silently truncated
+           at 128 (anim_group/anim_add_child have no cap of their own). */
+        uint32_t need = 0u;
+        for (uint32_t i = 0u; i < ac; ++i)
         {
-            if (args[i].kind == VAL_MOB) buf[n++] = args[i].u.mob;
+            if (args[i].kind == VAL_MOB) ++need;
             else if (args[i].kind == VAL_LIST)
-                for (uint32_t j = 0u; j < args[i].u.list.count && n < 128u; ++j)
-                    if (args[i].u.list.items[j].kind == VAL_MOB)
-                        buf[n++] = args[i].u.list.items[j].u.mob;
+                for (uint32_t j = 0u; j < args[i].u.list.count; ++j)
+                    if (args[i].u.list.items[j].kind == VAL_MOB) ++need;
         }
-        return val_mob(anim_group(s, buf, n));
+        {
+            AnimId   small[128];
+            AnimId  *buf = need <= 128u ? small : (AnimId *)sc_alloc(sc, need * sizeof(AnimId));
+            uint32_t n   = 0u;
+            for (uint32_t i = 0u; i < ac; ++i)
+            {
+                if (args[i].kind == VAL_MOB) buf[n++] = args[i].u.mob;
+                else if (args[i].kind == VAL_LIST)
+                    for (uint32_t j = 0u; j < args[i].u.list.count; ++j)
+                        if (args[i].u.list.items[j].kind == VAL_MOB)
+                            buf[n++] = args[i].u.list.items[j].u.mob;
+            }
+            return val_mob(anim_group(s, buf, n));
+        }
     }
     if (str_eq(name, "arrange") && ac >= 1)
     {
-        AnimId buf[128];
+        /* Pre-count (list length or child count) so >128 items are arranged,
+           not silently dropped by a fixed stack buffer. */
+        uint32_t need = 0u;
+        AnimId   small[128];
+        AnimId  *buf;
         uint32_t n = 0u;
         AnimVec3 dir = ac >= 2 ? as_vec(sc, args[1], ANIM_RIGHT) : ANIM_RIGHT;
         float buff = ac >= 3 ? (float)as_num(sc, args[2], 0.25) : 0.25f;
+        if (args[0].kind == VAL_LIST)     need = args[0].u.list.count;
+        else if (args[0].kind == VAL_MOB) need = anim_child_count(s, args[0].u.mob);
+        buf = need <= 128u ? small : (AnimId *)sc_alloc(sc, need * sizeof(AnimId));
         if (args[0].kind == VAL_LIST)
-            for (uint32_t j = 0u; j < args[0].u.list.count && n < 128u; ++j)
+            for (uint32_t j = 0u; j < args[0].u.list.count; ++j)
                 buf[n++] = as_mob(args[0].u.list.items[j]);
         else if (args[0].kind == VAL_MOB)
         {
             uint32_t cc = anim_child_count(s, args[0].u.mob);
-            for (uint32_t j = 0u; j < cc && n < 128u; ++j)
+            for (uint32_t j = 0u; j < cc; ++j)
                 buf[n++] = anim_child_at(s, args[0].u.mob, j);
         }
         anim_arrange(s, buf, n, dir, buff);
@@ -2493,14 +2521,16 @@ static Val eval_builtin(AnimScript *sc, const char *name, const Expr *const *raw
     }
     if (str_eq(name, "arrange_grid") && ac >= 3)
     {
-        AnimId buf[128];
+        uint32_t need = args[0].kind == VAL_LIST ? args[0].u.list.count : 0u;
+        AnimId   small[128];
+        AnimId  *buf = need <= 128u ? small : (AnimId *)sc_alloc(sc, need * sizeof(AnimId));
         uint32_t n = 0u;
         uint32_t rows = (uint32_t)as_num(sc, args[1], 1.0);
         uint32_t cols = (uint32_t)as_num(sc, args[2], 1.0);
         float hb = ac >= 4 ? (float)as_num(sc, args[3], 0.25) : 0.25f;
         float vb = ac >= 5 ? (float)as_num(sc, args[4], 0.25) : 0.25f;
         if (args[0].kind == VAL_LIST)
-            for (uint32_t j = 0u; j < args[0].u.list.count && n < 128u; ++j)
+            for (uint32_t j = 0u; j < args[0].u.list.count; ++j)
                 buf[n++] = as_mob(args[0].u.list.items[j]);
         anim_arrange_in_grid(s, buf, n, rows, cols, hb, vb);
         return args[0];
@@ -3666,23 +3696,36 @@ static Val eval_builtin(AnimScript *sc, const char *name, const Expr *const *raw
             if (str_eq(as_str(vbk), "typst")) bk = ANIM_TEX_TYPST;
             else if (str_eq(as_str(vbk), "latex")) bk = ANIM_TEX_LATEX;
         }
-        if (args[0].kind == VAL_LIST)
         {
-            const char *pts[64];
-            uint32_t n = MU_MIN(args[0].u.list.count, 64u);
-            for (uint32_t i = 0u; i < n; ++i)
-                pts[i] = as_str(args[0].u.list.items[i]) ? as_str(args[0].u.list.items[i]) : "";
-            if (arg_get(arg_names, args, raw_args, ac, 99u, "align", &val, NULL) && as_bool(sc, val))
+            AnimId out;
+            /* Fail loudly: clear the sticky engine error, run the compile, then
+               surface any failure (missing compiler or invalid source) as a script
+               error. The C API still returns the plain-text fallback mob so
+               existing callers keep a usable node. */
+            anim_clear_error();
+            if (args[0].kind == VAL_LIST)
             {
-                Val vgap;
-                float gap = arg_get(arg_names, args, raw_args, ac, 2u, "gap", &vgap, NULL) ? (float)as_num(sc, vgap, 0.25) : 0.25f;
-                return val_mob(anim_tex_align(s, bk, pts, n, wh, gap));
+                const char *pts[64];
+                uint32_t n = MU_MIN(args[0].u.list.count, 64u);
+                for (uint32_t i = 0u; i < n; ++i)
+                    pts[i] = as_str(args[0].u.list.items[i]) ? as_str(args[0].u.list.items[i]) : "";
+                if (arg_get(arg_names, args, raw_args, ac, 99u, "align", &val, NULL) && as_bool(sc, val))
+                {
+                    Val vgap;
+                    float gap = arg_get(arg_names, args, raw_args, ac, 2u, "gap", &vgap, NULL) ? (float)as_num(sc, vgap, 0.25) : 0.25f;
+                    out = anim_tex_align(s, bk, pts, n, wh, gap);
+                }
+                else
+                    out = anim_tex_parts(s, bk, pts, n, wh);
             }
-            return val_mob(anim_tex_parts(s, bk, pts, n, wh));
-        }
-        {
-            const char *expr = as_str(args[0]) ? as_str(args[0]) : "";
-            return val_mob(anim_tex(s, bk, expr, wh));
+            else
+            {
+                const char *expr = as_str(args[0]) ? as_str(args[0]) : "";
+                out = anim_tex(s, bk, expr, wh);
+            }
+            if (anim_last_error()[0] != '\0')
+                sc_error(sc, line, "%s", anim_last_error());
+            return val_mob(out);
         }
     }
     if (str_eq(name, "paragraph") && ac >= 1)
@@ -4464,7 +4507,16 @@ static Val eval_expr(AnimScript *sc, const Expr *e)
         case EX_NUM:  return val_num(e->u.num.val);
         case EX_BOOL: return val_bool(e->u.boolean.val);
         case EX_STR:  return val_str(e->u.str.str);
-        case EX_TEX:  return val_mob(anim_tex(sc->scene, ANIM_TEX_AUTO, e->u.str.str, 0.7f));
+        case EX_TEX:
+        {
+            /* Fail loudly on invalid TeX/typst or a missing compiler (see tex()). */
+            AnimId out;
+            anim_clear_error();
+            out = anim_tex(sc->scene, ANIM_TEX_AUTO, e->u.str.str, 0.7f);
+            if (anim_last_error()[0] != '\0')
+                sc_error(sc, e->line, "%s", anim_last_error());
+            return val_mob(out);
+        }
         case EX_HEX:
             return val_col(e->u.hex.has_alpha
                 ? anim_hex_a(e->u.hex.rgb, (float)e->u.hex.alpha / 255.0f)
@@ -4764,7 +4816,34 @@ static void exec_scene_bag(AnimScript *sc, const BagField *fields, uint32_t coun
             else if (str_eq(k, "transparent")) o->render.transparent_bg = as_bool(sc, v);
             else if (str_eq(k, "tonemap"))
             {
-                if (v.kind == VAL_NUM) o->render.tonemap = (AnimToneMapKind)(int)v.u.num;
+                if (v.kind == VAL_NUM)
+                {
+                    int tm = (int)v.u.num;
+                    if (tm < (int)ANIM_TONEMAP_SOFT || tm > (int)ANIM_TONEMAP_NONE)
+                        sc_error(sc, fields[i].val->line, "tonemap: unknown mode %d", tm);
+                    else
+                        o->render.tonemap = (AnimToneMapKind)tm;
+                }
+                else if (v.kind == VAL_STR)
+                {
+                    const char     *t  = v.u.str;
+                    AnimToneMapKind tm = ANIM_TONEMAP_SOFT;
+                    if      (str_eq(t, "soft"))       tm = ANIM_TONEMAP_SOFT;
+                    else if (str_eq(t, "aces"))       tm = ANIM_TONEMAP_ACES;
+                    else if (str_eq(t, "agx"))        tm = ANIM_TONEMAP_AGX;
+                    else if (str_eq(t, "reinhard"))   tm = ANIM_TONEMAP_REINHARD;
+                    else if (str_eq(t, "hable"))      tm = ANIM_TONEMAP_HABLE;
+                    else if (str_eq(t, "neutral"))    tm = ANIM_TONEMAP_NEUTRAL;
+                    else if (str_eq(t, "uchimura"))   tm = ANIM_TONEMAP_UCHIMURA;
+                    else if (str_eq(t, "aces_full"))  tm = ANIM_TONEMAP_ACES_FULL;
+                    else if (str_eq(t, "none"))       tm = ANIM_TONEMAP_NONE;
+                    else
+                    {
+                        sc_error(sc, fields[i].val->line, "tonemap: unknown mode '%s'", t);
+                        tm = ANIM_TONEMAP_SOFT;
+                    }
+                    o->render.tonemap = tm;
+                }
             }
         }
     }
@@ -5022,9 +5101,15 @@ static void seed_builtins(AnimScript *sc)
     env_set(sc, g, "cubic",               val_rate(ANIM_RATE_EASE_IN_OUT_CUBIC), false, NULL);
     env_set(sc, g, "spring",              val_rate(ANIM_RATE_SPRING), false, NULL);
 
-    env_set(sc, g, "soft",    val_num((double)ANIM_TONEMAP_SOFT), false, NULL);
-    env_set(sc, g, "aces",    val_num((double)ANIM_TONEMAP_ACES), false, NULL);
-    env_set(sc, g, "agx",     val_num((double)ANIM_TONEMAP_AGX), false, NULL);
+    env_set(sc, g, "soft",       val_num((double)ANIM_TONEMAP_SOFT), false, NULL);
+    env_set(sc, g, "aces",       val_num((double)ANIM_TONEMAP_ACES), false, NULL);
+    env_set(sc, g, "agx",        val_num((double)ANIM_TONEMAP_AGX), false, NULL);
+    env_set(sc, g, "reinhard",   val_num((double)ANIM_TONEMAP_REINHARD), false, NULL);
+    env_set(sc, g, "hable",      val_num((double)ANIM_TONEMAP_HABLE), false, NULL);
+    env_set(sc, g, "neutral",    val_num((double)ANIM_TONEMAP_NEUTRAL), false, NULL);
+    env_set(sc, g, "uchimura",   val_num((double)ANIM_TONEMAP_UCHIMURA), false, NULL);
+    env_set(sc, g, "aces_full",  val_num((double)ANIM_TONEMAP_ACES_FULL), false, NULL);
+    env_set(sc, g, "none",       val_num((double)ANIM_TONEMAP_NONE), false, NULL);
 
     env_set(sc, g, "tetra",   val_num((double)ANIM_POLY_TETRAHEDRON), false, NULL);
     env_set(sc, g, "cube_poly",val_num((double)ANIM_POLY_CUBE), false, NULL);
