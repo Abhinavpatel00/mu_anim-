@@ -4,9 +4,11 @@
  * Follows mu_lib/AGENTS.md conventions (C11, aligned block decls, zero hot malloc).
  */
 #include "anim_internal.h"
+#include "anim_script.h"
 #include "third_party/mugfx/desktop/platform.h"
 #include "third_party/mugfx/desktop/vk.h"
 #include <ctype.h>
+#include <signal.h>
 #include <sys/stat.h>
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
@@ -2573,6 +2575,204 @@ void anim_run_interactive(Platform *platform, Gpu *gpu, AnimRenderer *r, AnimTim
             cam_over  = true;
             zoom_mul *= (input->wheel_y > 0.0f) ? 1.1f : (1.0f / 1.1f);
             zoom_mul  = MU_CLAMP(zoom_mul, 0.2f, 8.0f);
+        }
+
+        if (playing)
+        {
+            t += input->dt * speed;
+            if (t > dur)
+                t = 0.0f;
+        }
+
+        anim_seek(tl, scene, t);
+        if (cam_over)
+        {
+            AnimCamera cam = anim_scene_camera(scene);
+            preview_orbit_cam(&cam, orbit_az, orbit_el);
+            cam.zoom *= zoom_mul;
+            anim_scene_set_camera(scene, cam);
+        }
+
+        if (mu_input_key_pressed(input, MU_KEY_F2))
+        {
+            char name[64];
+            snprintf(name, sizeof name, "mu_anim_shot_%03u.png", shot_n++);
+            anim_export_png(r, scene, &opts, name);
+            log_info("saved %s at t=%.2fs", name, (double)t);
+        }
+
+        opts.hud_progress = MU_CLAMP(t / dur, 0.0f, 1.0f);
+        opts.hud_playing  = playing;
+        if (frame_begin(gpu))
+        {
+            anim_render_to_frame(r, scene, &opts);
+            frame_end(gpu);
+        }
+    }
+}
+
+void anim_run_interactive_hot(Platform *platform, Gpu *gpu, AnimRenderer *r,
+                              AnimTimeline **ptl, AnimScene **pscene, AnimScript **psc,
+                              AnimScriptOpts *sopts, AnimRenderOpts opts,
+                              const char *script_path,
+                              volatile sig_atomic_t *reload_flag)
+{
+    MuInputState *input = platform_input(platform);
+    AnimTimeline *tl    = *ptl;
+    AnimScene    *scene = *pscene;
+    AnimScript   *sc    = *psc;
+    float         dur   = MU_MAX(anim_timeline_duration(tl), 1e-3f);
+    float         t     = 0.0f;
+    float         speed = 1.0f;
+    bool          playing     = true;
+    uint32_t      shot_n      = 0u;
+    bool          cam_over    = false;
+    float         orbit_az    = 0.0f;
+    float         orbit_el    = 0.0f;
+    float         zoom_mul    = 1.0f;
+    float         last_mx     = 0.0f;
+    float         last_my     = 0.0f;
+    bool          dragging_3d = false;
+    bool          want_reload = false;
+
+    opts.show_hud = true;
+
+    while (platform_poll(platform))
+    {
+        uint32_t w, h;
+        bool     shift = mu_input_key_down(input, MU_KEY_LEFT_SHIFT) || mu_input_key_down(input, MU_KEY_RIGHT_SHIFT);
+
+        if (mu_input_key_pressed(input, MU_KEY_ESCAPE))
+            break;
+        if (mu_input_key_pressed(input, MU_KEY_SPACE))
+            playing = !playing;
+        if (mu_input_key_pressed(input, MU_KEY_R))
+            want_reload = true;        /* 'R' = hot-reload the script */
+        if (mu_input_key_pressed(input, MU_KEY_HOME))
+            t = 0.0f;
+        if (mu_input_key_pressed(input, MU_KEY_C))
+        {
+            cam_over = false;
+            orbit_az = 0.0f;
+            orbit_el = 0.0f;
+            zoom_mul = 1.0f;
+        }
+        if (mu_input_key_pressed(input, MU_KEY_B))
+            opts.bloom = !opts.bloom;
+        if (mu_input_key_pressed(input, MU_KEY_H))
+            opts.show_hud = !opts.show_hud;
+        if (mu_input_key_pressed(input, MU_KEY_LEFT))
+        {
+            playing = false;
+            t       = MU_MAX(0.0f, t - (shift ? 1.0f : (1.0f / 30.0f)));
+        }
+        if (mu_input_key_pressed(input, MU_KEY_RIGHT))
+        {
+            playing = false;
+            t       = MU_MIN(dur, t + (shift ? 1.0f : (1.0f / 30.0f)));
+        }
+        if (mu_input_key_pressed(input, MU_KEY_1)) speed = 0.25f;
+        if (mu_input_key_pressed(input, MU_KEY_2)) speed = 0.5f;
+        if (mu_input_key_pressed(input, MU_KEY_3)) speed = 1.0f;
+        if (mu_input_key_pressed(input, MU_KEY_4)) speed = 2.0f;
+        if (mu_input_key_pressed(input, MU_KEY_5)) speed = 4.0f;
+
+        platform_size(platform, &w, &h);
+        gpu_resize(gpu, w, h);
+
+        if (opts.show_hud && mu_input_mouse_down(input, MU_MOUSE_LEFT) && input->mouse_y >= (float)h - 32.0f && w > 48u)
+        {
+            float u = MU_CLAMP((input->mouse_x - 24.0f) / (float)(w - 48u), 0.0f, 1.0f);
+            playing     = false;
+            dragging_3d = false;
+            t           = u * dur;
+        }
+        else if (mu_input_mouse_down(input, MU_MOUSE_LEFT))
+        {
+            if (!dragging_3d)
+            {
+                dragging_3d = true;
+                last_mx     = input->mouse_x;
+                last_my     = input->mouse_y;
+            }
+            else
+            {
+                float dx = input->mouse_x - last_mx;
+                float dy = input->mouse_y - last_my;
+                last_mx  = input->mouse_x;
+                last_my  = input->mouse_y;
+                if (fabsf(dx) > 0.1f || fabsf(dy) > 0.1f)
+                {
+                    cam_over  = true;
+                    orbit_az -= dx * 0.0055f;
+                    orbit_el += dy * 0.0055f;
+                }
+            }
+        }
+        else
+        {
+            dragging_3d = false;
+        }
+
+        if (fabsf(input->wheel_y) > 1e-4f)
+        {
+            cam_over  = true;
+            zoom_mul *= (input->wheel_y > 0.0f) ? 1.1f : (1.0f / 1.1f);
+            zoom_mul  = MU_CLAMP(zoom_mul, 0.2f, 8.0f);
+        }
+
+        /* ---- hot reload (file watcher / signal / 'R' key) ---- */
+        if (reload_flag && *reload_flag)
+        {
+            want_reload  = true;
+            *reload_flag = 0;
+        }
+        if (want_reload)
+        {
+            want_reload = false;
+
+            /* Preserve the user's current viewpoint across the swap. */
+            AnimCamera saved_cam = anim_scene_camera(scene);
+
+            AnimScript   *nsc    = anim_script_create();
+            AnimTimeline *ntl    = anim_timeline_create();
+            AnimScene    *nscene = anim_scene_create();
+
+            if (nsc && ntl && nscene &&
+                anim_script_exec_file(nsc, nscene, ntl, script_path, sopts))
+            {
+                anim_script_destroy(sc);
+                anim_timeline_destroy(tl);
+                anim_scene_destroy(scene);
+                sc = nsc; tl = ntl; scene = nscene;
+
+                anim_scene_set_camera(scene, saved_cam);
+
+                /* Re-apply the script's render options, but keep the live
+                 * window size (we cannot resize the swapchain mid-frame here). */
+                AnimRenderOpts nr = sopts->render;
+                nr.width  = opts.width;
+                nr.height = opts.height;
+                nr.fps    = opts.fps;
+                opts = nr;
+
+                dur = MU_MAX(anim_timeline_duration(tl), 1e-3f);
+                t = 0.0f;
+                playing = true;
+
+                /* Write the swapped pointers back to the caller. */
+                *psc = sc; *ptl = tl; *pscene = scene;
+                log_info("hot reloaded '%s' (duration %.2fs)", script_path, (double)dur);
+            }
+            else
+            {
+                const char *err = nsc ? anim_script_error(nsc) : "out of memory";
+                if (nscene) anim_scene_destroy(nscene);
+                if (ntl)    anim_timeline_destroy(ntl);
+                if (nsc)    anim_script_destroy(nsc);
+                fprintf(stderr, "hot reload failed, keeping previous version: %s\n",
+                        err ? err : "?");
+            }
         }
 
         if (playing)
