@@ -17,7 +17,6 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <signal.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -757,6 +756,10 @@ AnimId anim_markup(AnimScene *scene, const char *font_path, const char *markup_u
 void   anim_text_set_t2c(AnimScene *scene, AnimId text_id, const char *utf8_src, const char *substring, AnimColor color);
 AnimId anim_tex(AnimScene *scene, AnimTexBackend backend, const char *expr, float world_height);
 AnimId anim_tex_parts(AnimScene *scene, AnimTexBackend backend, const char *const *parts, uint32_t part_count, float world_height);
+/* Explicit, unique semantic IDs let matching-tex pair parts even when their
+ * source or order changes. IDs must be nonempty and shorter than ANIM_TAG_LEN. */
+AnimId anim_tex_parts_tagged(AnimScene *scene, AnimTexBackend backend, const char *const *parts,
+                             const char *const *ids, uint32_t part_count, float world_height);
 AnimId anim_tex_align(AnimScene *scene, AnimTexBackend backend, const char *const *lines, uint32_t line_count, float line_height, float line_spacing);
 AnimId anim_tex_diff(AnimScene *scene, AnimTexBackend backend, const char *const *parts_a, uint32_t count_a,
                      const char *const *parts_b, uint32_t count_b, float world_height,
@@ -1161,24 +1164,17 @@ bool          anim_export_gif(AnimRenderer *r, AnimTimeline *tl, AnimScene *scen
 bool          anim_export_sections(AnimRenderer *r, AnimTimeline *tl, AnimScene *scene, const AnimRenderOpts *opts, const char *out_dir);
 void          anim_run_interactive(Platform *platform, Gpu *gpu, AnimRenderer *r, AnimTimeline *tl, AnimScene *scene, AnimRenderOpts opts);
 
-/* Like anim_run_interactive, but reloads the .anim script on demand.
- *
- *   - `ptl` / `pscene` / `psc` are double pointers: on a successful reload the
- *     function swaps in a freshly parsed scene/timeline/script and writes the
- *     new pointers back through them (the callers' variables are updated too).
- *   - `script_path` is (re)loaded on every reload.
- *   - A reload is triggered when:
- *       * the user presses 'R' in the window, or
- *       * `reload_flag` (if non-NULL) becomes non-zero. The flag is cleared by
- *         this function, so it can be poked from a file-watcher thread, a signal
- *         handler, or a control socket.
- *   The current camera viewpoint is preserved across reloads, and a parse error
- *   keeps the previously rendered version on screen instead of crashing. */
-void          anim_run_interactive_hot(Platform *platform, Gpu *gpu, AnimRenderer *r,
-                                       AnimTimeline **ptl, AnimScene **pscene, AnimScript **psc,
-                                       AnimScriptOpts *sopts, AnimRenderOpts opts,
-                                       const char *script_path,
-                                       volatile sig_atomic_t *reload_flag);
+/* Called on the window/render thread each frame. Return any combination of
+ * ANIM_HOT_RELOAD and ANIM_HOT_QUIT. The callback must not block. */
+enum { ANIM_HOT_RELOAD = 1, ANIM_HOT_QUIT = 2 };
+enum { ANIM_HOT_OVERRIDE_FPS = 1, ANIM_HOT_OVERRIDE_BLUR = 2,
+       ANIM_HOT_OVERRIDE_TRANSPARENT = 4 };
+typedef int (*AnimHotPollFn)(void *user);
+void anim_run_interactive_hot(Platform *platform, Gpu *gpu, AnimRenderer *r,
+                              AnimTimeline **ptl, AnimScene **pscene, AnimScript **psc,
+                              AnimScriptOpts *sopts, AnimRenderOpts opts,
+                              const char *script_path, AnimHotPollFn poll_hot,
+                              void *poll_user, unsigned override_mask);
 AnimFrameStats anim_renderer_last_stats(const AnimRenderer *r);
 
 #ifdef __cplusplus

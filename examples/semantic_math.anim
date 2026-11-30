@@ -1,0 +1,20 @@
+// Explicit identities connect fragments across two equations.
+scene { bg: #080F20, fps: 30 }
+before = math_parts([
+    { id: "left_term",  tex: "x" },
+    { id: "operator",   tex: "+" },
+    { id: "right_term", tex: "x" }
+], size: 0.9, backend: "typst")
+after = math_parts([
+    { id: "right_term", tex: "y" },
+    { id: "operator",   tex: "+" },
+    { id: "left_term",  tex: "x" }
+], size: 0.9, backend: "typst")
+math_part(before, "left_term").color(#38BDF8)
+math_part(before, "right_term").color(GOLD)
+math_part(after, "left_term").color(#38BDF8)
+math_part(after, "right_term").color(GOLD)
+show(before)
+~0.5
+play(2s, rate: smooth) { match_math(before, after) }
+~0.5

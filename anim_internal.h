@@ -199,7 +199,15 @@ typedef struct AnimTexture {
     uint64_t hash;
 } AnimTexture;
 
+/* Resources owned by the live scene, deliberately excluded from snapshots. */
+typedef struct AnimOwnedResource {
+    void *ptr;
+    void (*destroy)(void *);
+    struct AnimOwnedResource *next;
+} AnimOwnedResource;
+
 struct AnimScene {
+    AnimOwnedResource *owned_resources;
     mu_id_pool    mob_pool;
     VMobHot      *hot;
     VMobCold     *cold;
@@ -277,6 +285,7 @@ struct AnimScene {
 };
 
 /* Internal helpers shared across TUs */
+void           anim__own_resource(AnimScene *s, void *ptr, void (*destroy)(void *));
 void           anim__set_error(const char *fmt, ...);
 uint32_t       anim__register_texture_rgba(AnimScene *s, const uint8_t *rgba, uint32_t w, uint32_t h);
 uint32_t       anim__load_texture_file(AnimScene *s, const char *path, uint32_t *out_w, uint32_t *out_h);

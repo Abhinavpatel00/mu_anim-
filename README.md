@@ -32,6 +32,13 @@
   - **Temporal motion blur** (`--blur N` sub-frame HDR accumulation via `fs_accum_blit`), 4-mip Karis-averaged HDR bloom, selectable **Soft / ACES / AgX / Reinhard / Hable / Neutral / Uchimura / ACES-full / None** tone mapping (`AnimRenderOpts.tonemap`, or `scene { tonemap: <name> }` in `.anim` scripts; default `agx`), radial **chromatic aberration** (`aberration_px`), **film grain** (`grain_amount`), **GPU Picture-in-Picture Zoomed Camera Inset** (`AnimRenderOpts.zoom_inset_enable` or timeline `anim_anim_zoom_inset_to`), resolution presets (`--preset 720p|1080p|4k|vertical|square`), and transparent alpha PNG export (`--alpha 1`).
   - Interactive GLFW/Vulkan live preview (`Space` play/pause, `Left`/`Right` scrub, mouse drag on scrub bar, right/middle-drag 3D orbit, scroll wheel zoom, `C` camera reset, `B` bloom, `H` HUD, `F2` screenshot, `Home`/`End`, `1`/`2`/`4` speed) and triple-buffered async `ffmpeg` MP4 + WAV audio muxing.
 
+## Concise animation authoring
+
+The `.anim` authoring layer supports reactive object properties, named timeline
+cues, sequential keyframes and reusable components. See
+[`docs/AUTHORING_FEATURES.md`](docs/AUTHORING_FEATURES.md) for the exact syntax,
+current limitations and examples; try `examples/authoring_features.anim`.
+
 ## Composable Reveals (create is one operation among many)
 
 Reveals are first-class values: *geometry ⊕ reveal ⊕ appearance ⊕ timeline*.
@@ -152,11 +159,15 @@ preview that updates the instant you save — no relaunch, no lost camera angle.
 ./anim_dsl_hot examples/calculus_tangent.anim --video out.mp4
 ```
 
-File watching is robust: it watches the **directory** (not the file) and also polls
-mtime, so it catches the atomic rename-saves used by vim, gedit and VS Code — not
-just plain overwrites. A parse error keeps the last good frame on screen and prints
-the error instead of crashing. The current camera viewpoint is preserved across
-reloads.
+The watcher detects normal saves and atomic rename-saves (used by many editors),
+with a content-polling fallback. Saves are debounced before parsing. A parse error
+keeps the last good scene and prints an error; fixing and saving the file reloads it.
+Playback position and pause state are preserved (the time is clamped if the new
+animation is shorter), as are user camera orbit and zoom adjustments. The window
+size remains fixed; command-line FPS, blur and transparency overrides are retained.
+
+Run the interactive save/recovery regression tests with `make check-hot` (on a
+headless Linux machine, use `xvfb-run -a make check-hot` and a Vulkan software driver).
 
 For long sessions you can run a persistent daemon that holds the GPU open and
 reloads on demand (file save, `--reload`, or SIGUSR1):

@@ -1,0 +1,24 @@
+// Authoring features: reusable components, reactive properties, keyframes, cues.
+scene { bg: #080F20, fps: 30, blur: 1, tonemap: agx }
+
+component Marker(r, tint) {
+    outer = circle(r).fill(tint, 0.35).stroke(tint, 3)
+    inner = dot(r: 0.09).fill(WHITE)
+    return group(outer, inner)
+}
+
+leader = Marker(0.42, #38BDF8)
+follower = Marker(0.20, #F9E26B)
+follower.pos := leader.center + (0, -0.8)
+title = text("Components + keyframes", 0.35).pos(0, 2.8).fill(WHITE)
+show(leader, follower, title)
+
+cue motion_start
+keyframes(leader, rate: smooth) {
+    at(0s) { pos: (-3, 0) }
+    at(1.5s) { pos: (0, 1) }
+    at(3s) { pos: (3, 0) }
+}
+cue motion_end
+at(motion_start + 0.5s, 1s) { indicate(title, 1.12, GOLD) }
+~0.5

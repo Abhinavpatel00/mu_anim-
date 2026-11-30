@@ -42,6 +42,24 @@ mu_anim: build/main.o libmu_anim.a
 test_anim: build/test_anim.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ)
 	$(CC) $^ -o $@ $(LIBS)
 
+test_semantic_math: build/test_semantic_math.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ)
+	$(CC) $^ -o $@ $(LIBS)
+
+check-math: test_semantic_math
+	./test_semantic_math
+
+test_dsl_authoring: build/test_dsl_authoring.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ)
+	$(CC) $^ -o $@ $(LIBS)
+
+check-authoring: test_dsl_authoring
+	./test_dsl_authoring
+
+bench_reactive: build/bench_reactive.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ)
+	$(CC) $^ -o $@ $(LIBS)
+
+bench-reactive: bench_reactive
+	./bench_reactive
+
 bench_snapshot: build/bench_snapshot.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ)
 	$(CC) $^ -o $@ $(LIBS)
 
@@ -66,13 +84,13 @@ threed_demo: build/threed_transitions_showcase.o build/platform.o $(LIB_OBJ) $(G
 anim_dsl: build/anim_dsl_cli.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ)
 	$(CC) $^ -o $@ $(LIBS)
 
-anim_dsl_hot: build/anim_dsl_hot.o build/hot_common.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ)
+anim_dsl_hot: build/anim_dsl_hot.o build/hot_common.o build/hot_watcher.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ)
 	$(CC) $^ -o $@ $(LIBS)
 
-anim_dsl_watch: build/anim_dsl_watch.o build/hot_common.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ)
+anim_dsl_watch: build/anim_dsl_watch.o build/hot_common.o build/hot_watcher.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ)
 	$(CC) $^ -o $@ $(LIBS)
 
-anim_dsl_daemon: build/anim_dsl_daemon.o build/hot_common.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ)
+anim_dsl_daemon: build/anim_dsl_daemon.o build/hot_common.o build/hot_watcher.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ)
 	$(CC) $^ -o $@ $(LIBS) -lpthread
 
 examples: physics_cs_demo graphics_pipeline_demo uniform_circular_motion_demo quaternions_demo noise_viz_demo threed_demo anim_dsl anim_dsl_hot anim_dsl_watch anim_dsl_daemon
@@ -113,7 +131,19 @@ build/anim_dsl_daemon.o: anim_dsl_daemon.c Makefile | build
 build/hot_common.o: examples/hot_common.c Makefile | build
 	$(CC) $(CFLAGS) $(WARN) $(INCLUDE) $(DEPEND) -c $< -o $@
 
+build/hot_watcher.o: examples/hot_watcher.c examples/hot_common.h Makefile | build
+	$(CC) $(CFLAGS) $(WARN) $(INCLUDE) $(DEPEND) -c $< -o $@
+
+build/test_semantic_math.o: tests/test_semantic_math.c anim.h anim_script.h Makefile | build
+	$(CC) $(CFLAGS) $(WARN) $(INCLUDE) $(DEPEND) -c $< -o $@
+
+build/test_dsl_authoring.o: tests/test_dsl_authoring.c anim.h anim_internal.h anim_script.h Makefile | build
+	$(CC) $(CFLAGS) $(WARN) $(INCLUDE) $(DEPEND) -c $< -o $@
+
 build/test_anim.o: tests/test_anim.c anim.h anim_script.h Makefile | build
+	$(CC) $(CFLAGS) $(WARN) $(INCLUDE) $(DEPEND) -c $< -o $@
+
+build/bench_reactive.o: tests/bench_reactive.c anim.h anim_script.h Makefile | build
 	$(CC) $(CFLAGS) $(WARN) $(INCLUDE) $(DEPEND) -c $< -o $@
 
 build/bench_snapshot.o: tests/bench_snapshot.c anim.h anim_internal.h Makefile | build
@@ -155,8 +185,15 @@ build/window-system: FORCE | build
 build build/glfw build/wayland:
 	mkdir -p $@
 
-check: test_anim
+# Requires an X11/Wayland display and Vulkan; on headless Linux use
+# xvfb-run -a make check-hot (with a software Vulkan ICD if needed).
+check-hot: anim_dsl_hot anim_dsl_daemon
+	python3 tests/test_hot_reload.py
+
+check: test_anim test_dsl_authoring test_semantic_math
 	./test_anim
+	./test_dsl_authoring
+	./test_semantic_math
 
 bench: bench_snapshot
 	./bench_snapshot
@@ -173,7 +210,7 @@ video: mu_anim
 	./mu_anim --video demo.mp4
 
 clean:
-	rm -rf build libmu_anim.a mu_anim.pc mu_anim test_anim bench_snapshot physics_cs_demo graphics_pipeline_demo uniform_circular_motion_demo quaternions_demo noise_viz_demo threed_demo anim_dsl
+	rm -rf build libmu_anim.a mu_anim.pc mu_anim test_anim test_dsl_authoring test_semantic_math bench_snapshot bench_reactive physics_cs_demo graphics_pipeline_demo uniform_circular_motion_demo quaternions_demo noise_viz_demo threed_demo anim_dsl
 
 mu_anim.pc: Makefile
 	@printf 'prefix=%s\nexec_prefix=$${prefix}\nlibdir=$${prefix}/lib\nincludedir=$${prefix}/include\n\nName: mu_anim\nDescription: C11 + Vulkan + Slang mathematical & technical animation engine and .anim DSL\nVersion: 1.0.0\nLibs: -L$${libdir} -lmu_anim %s\nCflags: -I$${includedir}/mu_anim\n' "$(PREFIX)" "$(LIBS)" > $@
@@ -202,4 +239,4 @@ FORCE:
 
 -include $(wildcard build/*.d build/glfw/*.d)
 
-.PHONY: all lib examples check bench shot video install uninstall clean shaders FORCE
+.PHONY: all lib examples check check-authoring check-hot check-math bench bench-reactive shot video install uninstall clean shaders FORCE

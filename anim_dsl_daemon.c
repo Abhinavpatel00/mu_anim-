@@ -29,11 +29,15 @@
 #include <unistd.h>
 #include <sys/socket.h>
 #include <sys/un.h>
-#include <pthread.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <time.h>
 #include <signal.h>
 #include <errno.h>
 
-#define SOCKET_PATH "/tmp/anim_dsl_daemon.sock"
+#define SOCKET_PATH_FORMAT "/tmp/anim_dsl_daemon-%lu.sock"
+#define LOCK_PATH_FORMAT "/tmp/anim_dsl_daemon-%lu.lock"
 #define MAX_CMD 256
 
 typedef struct {
@@ -61,14 +65,24 @@ static Platform     *g_platform = NULL;
 static Gpu          *g_gpu = NULL;
 static AnimRenderer *g_ren = NULL;
 static int           g_server_fd = -1;
+static int           g_client_fd = -1;
+static int           g_lock_fd = -1;
+static char          g_socket_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+static char          g_client_cmd[MAX_CMD];
+static size_t        g_client_len;
+static double        g_client_started;
+static double monotonic_seconds(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0.0;
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+static void socket_path(char *buf, size_t size)
+{
+    snprintf(buf, size, SOCKET_PATH_FORMAT, (unsigned long)getuid());
+}
 
-/* Reload is requested by the socket thread, the watcher thread, or SIGUSR1.
- * anim_run_interactive_hot() reads & clears this each frame. */
-static volatile sig_atomic_t g_reload = 0;
 static HotWatcher *g_watcher = NULL;
-
-static pthread_t     g_render_thread;
-static bool          g_render_running = false;
 
 static void print_usage(const char *argv0)
 {
@@ -97,6 +111,7 @@ static void print_usage(const char *argv0)
 static bool parse_args(int argc, char **argv, Args *a)
 {
     memset(a, 0, sizeof(Args));
+    a->shot_time = -1.0f;
     for (int i = 1; i < argc; ++i)
     {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) { print_usage(argv[0]); return false; }
@@ -129,84 +144,79 @@ static bool parse_args(int argc, char **argv, Args *a)
 
 static void cleanup_daemon(void)
 {
+    if (g_gpu) gpu_wait_idle(g_gpu);
     if (g_ren)  anim_renderer_destroy(g_ren);
-    if (g_gpu)  { gpu_wait_idle(g_gpu); gpu_destroy(g_gpu); }
+    if (g_gpu) gpu_destroy(g_gpu);
     if (g_platform) platform_destroy(g_platform);
     if (g_sc)   anim_script_destroy(g_sc);
     if (g_tl)   anim_timeline_destroy(g_tl);
     if (g_scene) anim_scene_destroy(g_scene);
-    unlink(SOCKET_PATH);
+    if (g_client_fd >= 0) close(g_client_fd);
+    if (g_server_fd >= 0) { close(g_server_fd); unlink(g_socket_path); }
+    if (g_lock_fd >= 0) close(g_lock_fd);
 }
 
-static void sigusr1_handler(int sig)
+/* Keep GLFW, Vulkan, watcher and IPC processing on the main thread. */
+static bool open_control_socket(void)
 {
-    (void)sig;
-    g_reload = 1; /* cleared by anim_run_interactive_hot on the next frame */
-}
-
-static void *render_thread_func(void *arg)
-{
-    (void)arg;
-    g_render_running = true;
-
-    /* Runs the interactive preview; reloads in place whenever g_reload is set.
-     * The double-pointers let it swap in a freshly parsed scene/timeline and
-     * write the new pointers back into our globals. */
-    anim_run_interactive_hot(g_platform, g_gpu, g_ren,
-                             &g_tl, &g_scene, &g_sc,
-                             &g_sopts, g_opts, g_args.script_path, &g_reload);
-
-    g_render_running = false;
-    return NULL;
-}
-
-static void *socket_thread_func(void *arg)
-{
-    (void)arg;
-
-    unlink(SOCKET_PATH);
-
-    g_server_fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (g_server_fd < 0) { perror("socket"); return NULL; }
-
     struct sockaddr_un addr = {0};
-    addr.sun_family = AF_UNIX;
-    strncpy(addr.sun_path, SOCKET_PATH, sizeof(addr.sun_path) - 1);
-
-    if (bind(g_server_fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
-        perror("bind"); close(g_server_fd); return NULL;
+    char lock_path[128];
+    socket_path(g_socket_path, sizeof g_socket_path);
+    snprintf(lock_path, sizeof lock_path, LOCK_PATH_FORMAT, (unsigned long)getuid());
+    g_lock_fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (g_lock_fd < 0 || flock(g_lock_fd, LOCK_EX | LOCK_NB) != 0) {
+        fprintf(stderr, "Another daemon is running or its lock is inaccessible\n");
+        return false;
     }
-
-    if (listen(g_server_fd, 5) < 0) { perror("listen"); close(g_server_fd); return NULL; }
-
-    printf("Daemon listening on %s\n", SOCKET_PATH);
-
-    while (true) {
-        int client_fd = accept(g_server_fd, NULL, NULL);
-        if (client_fd < 0) {
-            if (errno == EINTR) continue;
-            perror("accept");
-            continue;
-        }
-
-        char cmd[MAX_CMD] = {0};
-        ssize_t n = read(client_fd, cmd, sizeof(cmd) - 1);
-        if (n > 0) {
-            cmd[n] = '\0';
-            if (strcmp(cmd, "reload") == 0) {
-                g_reload = 1;
-                write(client_fd, "OK\n", 3);
-            } else if (strcmp(cmd, "quit") == 0) {
-                write(client_fd, "OK\n", 3);
-                close(client_fd);
-                kill(getpid(), SIGTERM);
-                return NULL;
-            } else {
-                write(client_fd, "Unknown command\n", 16);
+    g_server_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (g_server_fd < 0) { perror("socket"); return false; }
+    addr.sun_family = AF_UNIX;
+    socket_path(addr.sun_path, sizeof addr.sun_path);
+    unlink(g_socket_path);
+    if (bind(g_server_fd, (struct sockaddr *)&addr, sizeof addr) < 0 ||
+        chmod(g_socket_path, 0600) < 0 || listen(g_server_fd, 5) < 0) {
+        perror("daemon socket"); return false;
+    }
+    return true;
+}
+static int daemon_poll(void *arg)
+{
+    int result = hot_watcher_poll(arg);
+    if (g_client_fd < 0) {
+        g_client_fd = accept(g_server_fd, NULL, NULL);
+        if (g_client_fd >= 0) {
+            int flags = fcntl(g_client_fd, F_GETFL, 0);
+            g_client_len = 0;
+            g_client_started = monotonic_seconds();
+            if (flags < 0 || fcntl(g_client_fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+                close(g_client_fd); g_client_fd = -1;
             }
         }
-        close(client_fd);
     }
+    if (g_client_fd >= 0) {
+        ssize_t n = read(g_client_fd, g_client_cmd + g_client_len,
+                         sizeof g_client_cmd - 1 - g_client_len);
+        if (n > 0) {
+            char *newline;
+            const char *reply;
+            g_client_len += (size_t)n;
+            g_client_cmd[g_client_len] = '\0';
+            newline = strchr(g_client_cmd, '\n');
+            if (newline || g_client_len == sizeof g_client_cmd - 1) {
+                if (newline) *newline = '\0';
+                reply = "OK\n";
+                if (!strcmp(g_client_cmd, "reload")) result |= ANIM_HOT_RELOAD;
+                else if (!strcmp(g_client_cmd, "quit")) result |= ANIM_HOT_QUIT;
+                else reply = "Unknown command\n";
+                (void)send(g_client_fd, reply, strlen(reply), MSG_NOSIGNAL);
+                close(g_client_fd); g_client_fd = -1;
+            }
+        } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) ||
+                   monotonic_seconds() - g_client_started > 2.0) {
+            close(g_client_fd); g_client_fd = -1;
+        }
+    }
+    return result;
 }
 
 static bool init_daemon(Args *a)
@@ -254,26 +264,32 @@ static bool init_daemon(Args *a)
     return true;
 }
 
-static void send_command(const char *cmd)
+static int send_command(const char *cmd)
 {
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) { fprintf(stderr, "Cannot connect to daemon\n"); return; }
+    if (fd < 0) { fprintf(stderr, "Cannot connect to daemon\n"); return 1; }
 
     struct sockaddr_un addr = {0};
     addr.sun_family = AF_UNIX;
-    strncpy(addr.sun_path, SOCKET_PATH, sizeof(addr.sun_path) - 1);
+    socket_path(addr.sun_path, sizeof addr.sun_path);
 
     if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
         fprintf(stderr, "Daemon not running\n");
         close(fd);
-        return;
+        return 1;
     }
 
-    write(fd, cmd, strlen(cmd));
+    char request[MAX_CMD];
+    int len = snprintf(request, sizeof request, "%s\n", cmd);
+    if (len < 0 || (size_t)len >= sizeof request ||
+        send(fd, request, (size_t)len, MSG_NOSIGNAL) != len) { close(fd); return 1; }
     char buf[64];
-    read(fd, buf, sizeof(buf));
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    if (n <= 0) { close(fd); return 1; }
+    buf[n] = '\0';
     printf("%s", buf);
     close(fd);
+    return strcmp(buf, "OK\n") != 0;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -281,50 +297,28 @@ static void send_command(const char *cmd)
 int main(int argc, char **argv)
 {
     Args a;
+    /* Client commands must be handled before parsing daemon options. */
+    if (argc == 2 && !strcmp(argv[1], "--reload")) return send_command("reload");
+    if (argc == 2 && !strcmp(argv[1], "--quit")) return send_command("quit");
     if (!parse_args(argc, argv, &a)) return 1;
-
-    /* Client commands */
-    for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "--reload") == 0) { send_command("reload"); return 0; }
-        if (strcmp(argv[i], "--quit") == 0)   { send_command("quit");   return 0; }
-    }
-
-    if (!a.daemon_mode) {
-        print_usage(argv[0]);
+    if (!a.daemon_mode || !a.script_path) { print_usage(argv[0]); return 1; }
+    if (a.shot_path || a.video_path || a.gif_path || a.sections_dir) {
+        fprintf(stderr, "Daemon mode requires an interactive preview; use anim_dsl_hot for exports\n");
         return 1;
     }
-
-    if (!a.script_path) {
-        fprintf(stderr, "Error: No script specified\n");
-        return 1;
-    }
-
-    if (!init_daemon(&a)) return 1;
-
-    /* Watch the script file (robust to atomic-rename editors); sets g_reload. */
-    g_watcher = hot_watcher_start(a.script_path, &g_reload);
-
-    /* SIGUSR1 → reload. */
-    signal(SIGUSR1, sigusr1_handler);
-
-    printf("Daemon running. PID: %d\n", getpid());
-    printf("Reload: ./anim_dsl_daemon --reload  |  kill -USR1 %d  |  save '%s'\n",
-           getpid(), a.script_path);
-    printf("Quit:   ./anim_dsl_daemon --quit   |  close the window  |  kill %d\n", getpid());
-
-    /* Start socket thread */
-    pthread_t socket_thread;
-    pthread_create(&socket_thread, NULL, socket_thread_func, NULL);
-
-    /* Start render thread (also handles reloads) */
-    pthread_create(&g_render_thread, NULL, render_thread_func, NULL);
-
-    /* Main thread waits for the render thread to finish (window closed / quit). */
-    pthread_join(g_render_thread, NULL);
-
-    if (g_watcher) { hot_watcher_stop(g_watcher); g_watcher = NULL; }
+    if (!open_control_socket()) { cleanup_daemon(); return 1; }
+    if (!init_daemon(&a)) { cleanup_daemon(); return 1; }
+    g_watcher = hot_watcher_start(a.script_path);
+    if (!g_watcher) { fprintf(stderr, "Cannot start file watcher\n"); cleanup_daemon(); return 1; }
+    printf("Daemon running. PID: %d; watching %s\n", getpid(), a.script_path);
+    fflush(stdout);
+    anim_run_interactive_hot(g_platform, g_gpu, g_ren,
+                             &g_tl, &g_scene, &g_sc, &g_sopts, g_opts,
+                             g_args.script_path, daemon_poll, g_watcher,
+                             ((a.lowres || a.ovr_fps) ? ANIM_HOT_OVERRIDE_FPS : 0u) |
+                             ((a.lowres || a.ovr_blur) ? ANIM_HOT_OVERRIDE_BLUR : 0u) |
+                             (a.transparent ? ANIM_HOT_OVERRIDE_TRANSPARENT : 0u));
+    hot_watcher_stop(g_watcher);
     cleanup_daemon();
-    pthread_join(socket_thread, NULL);
-
     return 0;
 }

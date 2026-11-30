@@ -509,11 +509,27 @@ AnimScene *anim_scene_create(void)
     return s;
 }
 
+void anim__own_resource(AnimScene *s, void *ptr, void (*destroy)(void *))
+{
+    AnimOwnedResource *node;
+    if (!s || !ptr || !destroy) return;
+    node = (AnimOwnedResource *)malloc(sizeof *node);
+    MU_ASSERT(node != NULL);
+    node->ptr = ptr; node->destroy = destroy;
+    node->next = s->owned_resources; s->owned_resources = node;
+}
+
 void anim_scene_destroy(AnimScene *s)
 {
     uint32_t i;
     if (!s)
         return;
+    while (s->owned_resources) {
+        AnimOwnedResource *node = s->owned_resources;
+        s->owned_resources = node->next;
+        node->destroy(node->ptr);
+        free(node);
+    }
     if (s->owns_textures && s->textures)
     {
         for (i = 0u; i < s->texture_count; ++i)

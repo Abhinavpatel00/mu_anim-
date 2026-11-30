@@ -931,6 +931,7 @@ AnimId anim_variable(AnimScene *s, const char *label, AnimTrackerId tracker,
     vd = (VarSyncData *)malloc(sizeof *vd);
     if (vd)
     {
+        anim__own_resource(s, vd, free);
         vd->tracker = tracker;
         vd->num_id  = num_id;
         vd->eq_id   = eq_id;
@@ -1541,6 +1542,13 @@ typedef struct ParticleSimDesc {
     AnimId   *dots;
 } ParticleSimDesc;
 
+static void particle_sys_free(void *ptr)
+{
+    ParticleSimDesc *ps = (ParticleSimDesc *)ptr;
+    if (!ps) return;
+    free(ps->vel); free(ps->phase); free(ps->dots); free(ps);
+}
+
 static void particle_sys_updater(AnimScene *s, AnimId target, float dt, void *user)
 {
     ParticleSimDesc *ps = (ParticleSimDesc *)user;
@@ -1598,6 +1606,7 @@ AnimId anim_particle_system(AnimScene *s, uint32_t count, AnimVec3 origin,
     ps->phase    = (float *)malloc((size_t)n * sizeof *ps->phase);
     ps->dots     = (AnimId *)malloc((size_t)n * sizeof *ps->dots);
     MU_ASSERT(ps->vel && ps->phase && ps->dots);
+    anim__own_resource(s, ps, particle_sys_free);
 
     for (i = 0u; i < n; ++i)
     {
@@ -2779,6 +2788,7 @@ AnimId anim_animated_stream_lines(AnimScene *s, AnimId axes_id, AnimFieldFn fn,
     ad = (AnimatedStreamDesc *)malloc(sizeof *ad);
     if (!ad)
         return grp;
+    anim__own_resource(s, ad, free);
     ad->flow_speed = fabsf(flow_speed) > 1e-4f ? flow_speed : 1.0f;
     anim_add_updater(s, grp, animated_stream_updater, ad, NULL, 0u, NULL, 0u);
     return grp;

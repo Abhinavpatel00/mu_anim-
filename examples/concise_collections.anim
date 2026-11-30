@@ -1,0 +1,10 @@
+// Short, single-statement plays and list operations.
+scene { bg: #080F20, fps: 30 }
+a = circle(0.4).pos(-2, 0)
+b = circle(0.4).pos(0, 0)
+c = circle(0.4).pos(2, 0)
+items = [a, b, c]
+style(items, fill: BLUE, stroke: GOLD, stroke_width: 3, opacity: 0.9)
+play(1s, linear) create(items)
+~0.5
+play(1s) uncreate(items)

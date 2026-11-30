@@ -6,7 +6,10 @@ build/
 mu_anim
 anim_dsl
 test_anim
+test_dsl_authoring
+test_semantic_math
 bench_snapshot
+bench_reactive
 *_demo
 
 # Generated media / caches

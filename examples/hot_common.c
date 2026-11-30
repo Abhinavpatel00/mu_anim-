@@ -1,16 +1,4 @@
-/*
- * hot_common.c — shared hot-reload infrastructure for the mu_anim DSL runners.
- *
- * Two pieces live here so the `anim_dsl_hot` and `anim_dsl_watch` binaries share
- * one correct implementation:
- *
- *   1. HotWatcher (see header) — a robust file watcher (inotify on the directory
- *      + mtime fallback + SIGUSR1) that raises a flag when a .anim script changes.
- *
- *   2. anim_dsl_hot_run() — the CLI driver: parse args, build the scene/renderer,
- *      then either export a frame/video or run the interactive hot-reloading
- *      preview via anim_run_interactive_hot().
- */
+/* Shared CLI driver for anim_dsl_hot and anim_dsl_watch. */
 #include "hot_common.h"
 
 #include "third_party/mugfx/desktop/external/mu_lib/mu/mu_macros.h"
@@ -26,158 +14,9 @@
 #include <stdbool.h>
 #include <unistd.h>
 #include <signal.h>
-#include <pthread.h>
 #include <time.h>
-#include <poll.h>
-#include <sys/inotify.h>
 #include <sys/stat.h>
 #include <errno.h>
-
-/* ========================================================================== */
-/* HotWatcher                                                                 */
-/* ========================================================================== */
-
-#define MAX_PATH 4096
-#define WATCH_MASK (IN_MODIFY | IN_MOVED_TO | IN_CLOSE_WRITE | IN_CREATE)
-
-struct HotWatcher {
-    volatile sig_atomic_t *flag;
-    char   path[MAX_PATH];
-    char   dir[MAX_PATH];
-    char   base[MAX_PATH];
-    int    inotify_fd;
-    int    wd;
-    int    stop;
-    time_t last_mtime;
-    pthread_t thread;
-};
-
-/* The signal handler can only reach the flag through a global, since signal
- * handlers take no user pointer. Only one watcher is expected per process. */
-static volatile sig_atomic_t *g_sig_flag = NULL;
-
-static void sigusr1_handler(int sig)
-{
-    (void)sig;
-    if (g_sig_flag)
-        *g_sig_flag = 1;
-}
-
-static void split_path(const char *path, char *dir, char *base)
-{
-    const char *slash = strrchr(path, '/');
-    if (!slash) {
-        strcpy(dir, ".");
-        strncpy(base, path, MAX_PATH - 1);
-        base[MAX_PATH - 1] = '\0';
-    } else {
-        size_t dlen = (size_t)(slash - path);
-        if (dlen >= MAX_PATH) dlen = MAX_PATH - 1;
-        memcpy(dir, path, dlen);
-        dir[dlen] = '\0';
-        strncpy(base, slash + 1, MAX_PATH - 1);
-        base[MAX_PATH - 1] = '\0';
-    }
-}
-
-static time_t file_mtime(const char *path)
-{
-    struct stat st;
-    if (stat(path, &st) != 0)
-        return 0;
-    return st.st_mtime;
-}
-
-static void *watch_thread(void *arg)
-{
-    HotWatcher *w = (HotWatcher *)arg;
-    char buf[4096];
-
-    while (!w->stop) {
-        if (w->inotify_fd >= 0) {
-            struct pollfd pfd;
-            pfd.fd     = w->inotify_fd;
-            pfd.events = POLLIN;
-            int rc = poll(&pfd, 1, 200); /* 200 ms tick → mtime fallback */
-            if (rc > 0) {
-                ssize_t n = read(w->inotify_fd, buf, sizeof(buf) - 1);
-                if (n > 0) {
-                    ssize_t i = 0;
-                    while (i < n) {
-                        struct inotify_event *ev = (struct inotify_event *)(buf + i);
-                        if (ev->len && strcmp(ev->name, w->base) == 0 &&
-                            (ev->mask & WATCH_MASK)) {
-                            *w->flag = 1;
-                            w->last_mtime = file_mtime(w->path);
-                        }
-                        i += (ssize_t)sizeof(struct inotify_event) + (ssize_t)ev->len;
-                    }
-                }
-            }
-        } else {
-            usleep(200000); /* no inotify: rely on mtime alone */
-        }
-
-        /* mtime fallback (catches anything inotify missed). */
-        time_t mt = file_mtime(w->path);
-        if (mt != w->last_mtime) {
-            w->last_mtime = mt;
-            *w->flag = 1;
-        }
-    }
-    return NULL;
-}
-
-HotWatcher *hot_watcher_start(const char *script_path, volatile sig_atomic_t *flag)
-{
-    if (!script_path || !flag)
-        return NULL;
-
-    HotWatcher *w = (HotWatcher *)calloc(1, sizeof *w);
-    if (!w)
-        return NULL;
-
-    w->flag = flag;
-    strncpy(w->path, script_path, MAX_PATH - 1);
-    w->path[MAX_PATH - 1] = '\0';
-    split_path(w->path, w->dir, w->base);
-    w->last_mtime = file_mtime(w->path);
-
-    w->inotify_fd = inotify_init1(IN_NONBLOCK);
-    if (w->inotify_fd >= 0) {
-        w->wd = inotify_add_watch(w->inotify_fd, w->dir, WATCH_MASK);
-        if (w->wd < 0) {
-            close(w->inotify_fd);
-            w->inotify_fd = -1;
-        }
-    }
-
-    /* Arm SIGUSR1 → flag. */
-    g_sig_flag = flag;
-    signal(SIGUSR1, sigusr1_handler);
-
-    w->stop = 0;
-    if (pthread_create(&w->thread, NULL, watch_thread, w) != 0) {
-        /* Watcher thread unavailable: inotify relies on the loop above, so fall
-         * back to SIGUSR1-driven reloads only. */
-        w->inotify_fd = -1;
-    }
-    return w;
-}
-
-void hot_watcher_stop(HotWatcher *w)
-{
-    if (!w)
-        return;
-    w->stop = 1;
-    pthread_join(w->thread, NULL);
-    if (w->inotify_fd >= 0) {
-        if (w->wd >= 0)
-            inotify_rm_watch(w->inotify_fd, w->wd);
-        close(w->inotify_fd);
-    }
-    free(w);
-}
 
 /* ========================================================================== */
 /* Shared CLI driver (anim_dsl_hot / anim_dsl_watch)                          */
@@ -224,6 +63,7 @@ static void print_usage(const char *argv0)
 static bool parse_args(int argc, char **argv, Args *a)
 {
     memset(a, 0, sizeof(Args));
+    a->shot_time = -1.0f;
     for (int i = 1; i < argc; ++i)
     {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) { print_usage(argv[0]); return false; }
@@ -265,8 +105,9 @@ typedef struct {
 
 static void destroy_hot_state(HotState *hs)
 {
+    if (hs->gpu)  gpu_wait_idle(hs->gpu);
     if (hs->ren)  anim_renderer_destroy(hs->ren);
-    if (hs->gpu)  { gpu_wait_idle(hs->gpu); gpu_destroy(hs->gpu); }
+    if (hs->gpu)  gpu_destroy(hs->gpu);
     if (hs->platform) platform_destroy(hs->platform);
     if (hs->sc)   anim_script_destroy(hs->sc);
     if (hs->tl)   anim_timeline_destroy(hs->tl);
@@ -358,8 +199,12 @@ int anim_dsl_hot_run(int argc, char **argv)
     }
     else
     {
-        volatile sig_atomic_t reload = 0;
-        HotWatcher *w = a.watch_mode ? hot_watcher_start(a.script_path, &reload) : NULL;
+        HotWatcher *w = a.watch_mode ? hot_watcher_start(a.script_path) : NULL;
+        if (a.watch_mode && !w) {
+            fprintf(stderr, "Cannot start file watcher for %s\n", a.script_path);
+            destroy_hot_state(&hs);
+            return 1;
+        }
 
         if (a.watch_mode)
             log_info("Hot reload: edit '%s' and save, press 'R', or `kill -USR1 %d`",
@@ -368,7 +213,11 @@ int anim_dsl_hot_run(int argc, char **argv)
         hs.running = true;
         anim_run_interactive_hot(hs.platform, hs.gpu, hs.ren,
                                 &hs.tl, &hs.scene, &hs.sc,
-                                &hs.sopts, hs.opts, a.script_path, &reload);
+                                &hs.sopts, hs.opts, a.script_path,
+                                w ? hot_watcher_poll : NULL, w,
+                                ((a.lowres || a.ovr_fps) ? ANIM_HOT_OVERRIDE_FPS : 0u) |
+                                ((a.lowres || a.ovr_blur) ? ANIM_HOT_OVERRIDE_BLUR : 0u) |
+                                (a.transparent ? ANIM_HOT_OVERRIDE_TRANSPARENT : 0u));
 
         if (w) hot_watcher_stop(w);
     }

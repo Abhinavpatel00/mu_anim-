@@ -1803,8 +1803,9 @@ static bool compile_tex_to_svg(AnimTexBackend backend, const char *const *parts,
     return *out_svg != NULL;
 }
 
-static AnimId build_tex_from_parts(AnimScene *s, AnimTexBackend backend, const char *const *parts,
-                                   const bool *tagged, uint32_t count, float world_height)
+static AnimId build_tex_from_parts_with_ids(AnimScene *s, AnimTexBackend backend, const char *const *parts,
+                                            const bool *tagged, uint32_t count, float world_height,
+                                            const char *const *ids)
 {
     AnimTexBackend resolved = resolve_backend(backend, parts, count);
     uint64_t       h        = 14695981039346656037ull;
@@ -1848,7 +1849,7 @@ static AnimId build_tex_from_parts(AnimScene *s, AnimTexBackend backend, const c
                 anim_shift(s, pm, ANIM_V3(cursor_x - bmin.x, 0.0f, 0.0f));
                 cursor_x += (bmax.x - bmin.x) + wh * 0.25f;
                 if (tagged[i])
-                    anim_set_tag(s, pm, parts[i]);
+                    anim_set_tag(s, pm, ids ? ids[i] : parts[i]);
                 anim_add_child(s, grp, pm);
             }
             anim_move_to(s, grp, ANIM_V3(0.0f, 0.0f, 0.0f));
@@ -1866,7 +1867,9 @@ static AnimId build_tex_from_parts(AnimScene *s, AnimTexBackend backend, const c
         if (tagged[i])
         {
             if (tag_idx < sp->part_count && ANIM_ID_VALID(sp->part_groups[tag_idx]))
-                anim_set_tag(s, sp->part_groups[tag_idx], parts[i]);
+                anim_set_tag(s, sp->part_groups[tag_idx], ids ? ids[i] : parts[i]);
+            else if (ids)
+                anim__set_error("anim_tex_parts_tagged: part '%s' produced no identifiable glyphs", ids[i]);
             tag_idx++;
         }
     }
@@ -1877,6 +1880,12 @@ static AnimId build_tex_from_parts(AnimScene *s, AnimTexBackend backend, const c
         free(svg);
         return root;
     }
+}
+
+static AnimId build_tex_from_parts(AnimScene *s, AnimTexBackend backend, const char *const *parts,
+                                   const bool *tagged, uint32_t count, float world_height)
+{
+    return build_tex_from_parts_with_ids(s, backend, parts, tagged, count, world_height, NULL);
 }
 
 AnimId anim_tex(AnimScene *s, AnimTexBackend backend, const char *expr, float world_height)
@@ -1956,6 +1965,27 @@ AnimId anim_tex_parts(AnimScene *s, AnimTexBackend backend, const char *const *p
     for (i = 0u; i < n; ++i)
         tagged[i] = true;
     return build_tex_from_parts(s, backend, parts, tagged, n, world_height);
+}
+
+AnimId anim_tex_parts_tagged(AnimScene *s, AnimTexBackend backend, const char *const *parts,
+                             const char *const *ids, uint32_t count, float world_height)
+{
+    bool tagged[ANIM_MAX_PARTS];
+    if (!s || !parts || !ids || count == 0u || count > ANIM_MAX_PARTS) {
+        anim__set_error("anim_tex_parts_tagged: expected 1..%d parts and matching IDs", ANIM_MAX_PARTS);
+        return ANIM_ID_NIL;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!parts[i] || !parts[i][0] || !ids[i] || !ids[i][0] || strlen(ids[i]) >= ANIM_TAG_LEN) {
+            anim__set_error("anim_tex_parts_tagged: parts and IDs must be nonempty; IDs must be shorter than %d bytes", ANIM_TAG_LEN);
+            return ANIM_ID_NIL;
+        }
+        for (uint32_t j = 0; j < i; ++j) if (strcmp(ids[i], ids[j]) == 0) {
+            anim__set_error("anim_tex_parts_tagged: duplicate ID '%s'", ids[i]); return ANIM_ID_NIL;
+        }
+        tagged[i] = true;
+    }
+    return build_tex_from_parts_with_ids(s, backend, parts, tagged, count, world_height, ids);
 }
 
 AnimId anim_tex_align(AnimScene *s, AnimTexBackend backend, const char *const *lines,

@@ -2615,7 +2615,8 @@ void anim_run_interactive_hot(Platform *platform, Gpu *gpu, AnimRenderer *r,
                               AnimTimeline **ptl, AnimScene **pscene, AnimScript **psc,
                               AnimScriptOpts *sopts, AnimRenderOpts opts,
                               const char *script_path,
-                              volatile sig_atomic_t *reload_flag)
+                              AnimHotPollFn poll_hot, void *poll_user,
+                              unsigned override_mask)
 {
     MuInputState *input = platform_input(platform);
     AnimTimeline *tl    = *ptl;
@@ -2722,43 +2723,48 @@ void anim_run_interactive_hot(Platform *platform, Gpu *gpu, AnimRenderer *r,
         }
 
         /* ---- hot reload (file watcher / signal / 'R' key) ---- */
-        if (reload_flag && *reload_flag)
+        if (poll_hot)
         {
-            want_reload  = true;
-            *reload_flag = 0;
+            int events = poll_hot(poll_user);
+            if (events & ANIM_HOT_QUIT) break;
+            if (events & ANIM_HOT_RELOAD) want_reload = true;
         }
         if (want_reload)
         {
             want_reload = false;
 
-            /* Preserve the user's current viewpoint across the swap. */
-            AnimCamera saved_cam = anim_scene_camera(scene);
-
             AnimScript   *nsc    = anim_script_create();
             AnimTimeline *ntl    = anim_timeline_create();
             AnimScene    *nscene = anim_scene_create();
+            AnimScriptOpts candidate_opts = {0};
 
             if (nsc && ntl && nscene &&
-                anim_script_exec_file(nsc, nscene, ntl, script_path, sopts))
+                anim_script_exec_file(nsc, nscene, ntl, script_path, &candidate_opts))
             {
+                /* Old scene resources can still be in flight on the GPU. */
+                gpu_wait_idle(gpu);
                 anim_script_destroy(sc);
                 anim_timeline_destroy(tl);
                 anim_scene_destroy(scene);
                 sc = nsc; tl = ntl; scene = nscene;
 
-                anim_scene_set_camera(scene, saved_cam);
+                *sopts = candidate_opts;
 
                 /* Re-apply the script's render options, but keep the live
                  * window size (we cannot resize the swapchain mid-frame here). */
                 AnimRenderOpts nr = sopts->render;
                 nr.width  = opts.width;
                 nr.height = opts.height;
-                nr.fps    = opts.fps;
+                if (override_mask & ANIM_HOT_OVERRIDE_FPS) nr.fps = opts.fps;
+                if (override_mask & ANIM_HOT_OVERRIDE_BLUR)
+                    nr.motion_blur_samples = opts.motion_blur_samples;
+                if (override_mask & ANIM_HOT_OVERRIDE_TRANSPARENT)
+                    nr.transparent_bg = opts.transparent_bg;
+                nr.show_hud = opts.show_hud;
                 opts = nr;
 
                 dur = MU_MAX(anim_timeline_duration(tl), 1e-3f);
-                t = 0.0f;
-                playing = true;
+                t = MU_MIN(t, dur);
 
                 /* Write the swapped pointers back to the caller. */
                 *psc = sc; *ptl = tl; *pscene = scene;
@@ -2767,11 +2773,11 @@ void anim_run_interactive_hot(Platform *platform, Gpu *gpu, AnimRenderer *r,
             else
             {
                 const char *err = nsc ? anim_script_error(nsc) : "out of memory";
+                fprintf(stderr, "hot reload failed, keeping previous version: %s\n",
+                        err ? err : "?");
                 if (nscene) anim_scene_destroy(nscene);
                 if (ntl)    anim_timeline_destroy(ntl);
                 if (nsc)    anim_script_destroy(nsc);
-                fprintf(stderr, "hot reload failed, keeping previous version: %s\n",
-                        err ? err : "?");
             }
         }
 

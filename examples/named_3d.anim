@@ -1,0 +1,6 @@
+scene { bg: #08101F, tonemap: agx, fps: 30, blur: 1 }
+cam = camera(pos: (5, 3, 7), target: (0, 0, 0), fov: 40)
+ball = sphere(radius: 1.2, u_steps: 24, v_steps: 16).fill(#38BDF8).wireframe(8, 0.2)
+play(1s) { camera -> cam; fade_in(ball) }
+play(2s, rate: linear) { rotating(ball, TAU, UP) }
+~0.5

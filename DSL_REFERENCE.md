@@ -1,5 +1,7 @@
 # mu_anim .anim DSL — Complete Reference
 
+> For the new reactive properties, cues, keyframes, and components, see [Authoring features](docs/AUTHORING_FEATURES.md). This older reference may describe APIs that differ from the current interpreter; use the new guide and implementation when in doubt.
+
 > **Version:** 1.0  
 > **Engine:** mu_anim (C11 + Vulkan + Slang)  
 > **CLI:** `./anim_dsl script.anim [options]`

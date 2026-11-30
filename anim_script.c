@@ -9,12 +9,13 @@
 #include "anim_internal.h"
 
 #include <ctype.h>
+#include <float.h>
 
 /* ------------------------------------------------------------------ limits */
 
 enum {
     SC_MAX_PARAMS   = 8,
-    SC_MAX_ARGS     = 24,
+    SC_MAX_ARGS     = 64,
     SC_MAX_SPECS    = 256,
     SC_MAX_ERR      = 512,
     SC_MAX_LOOP_ITERS = 1000000
@@ -103,6 +104,11 @@ typedef struct BagField {
     const char *key;
     Expr       *val;
 } BagField;
+typedef struct Keyframe {
+    Expr *time;
+    Expr *rate;
+    Expr *values;
+} Keyframe;
 
 struct Expr {
     ExprKind kind;
@@ -141,6 +147,9 @@ typedef enum StmtKind {
     ST_RETURN,
     ST_PLAY,
     ST_WAIT,
+    ST_MARKER,
+    ST_KEYFRAMES,
+    ST_PROPERTY_BIND,
     ST_ARROW_CUE /* inside play: lhs -> rhs */
 } StmtKind;
 
@@ -155,7 +164,7 @@ struct Stmt {
         struct { Stmt **items; uint32_t count; } block;
         struct { Expr *cond; Stmt *then_b; Stmt *else_b; } ifs;
         struct { const char *var; Expr *list; Stmt *body; } for_l;
-        struct { const char *name; const char **params; uint32_t param_count; Stmt *body; } fn;
+        struct { const char *name; const char **params; Expr **defaults; uint32_t param_count; Stmt *body; bool component; } fn;
         struct { Expr *expr; } ret;
         struct {
             int      mode; /* 0=play, 1=lagged, 2=sequence, 3=at */
@@ -166,6 +175,9 @@ struct Stmt {
             Stmt    *body;
         } play;
         struct { Expr *dur; } wait;
+        struct { const char *name; Expr *time; } marker;
+        struct { Expr *target; Expr *rate; Keyframe *frames; uint32_t count; } keys;
+        struct { Expr *lhs; Expr *rhs; } binding;
         struct { Expr *lhs; Expr *rhs; } arrow_cue;
     } u;
 };
@@ -206,7 +218,9 @@ typedef struct ValBag {
 
 typedef struct ScriptFn {
     bool         is_lambda;
+    bool         is_component;
     const char  *params[SC_MAX_PARAMS];
+    Expr        *defaults[SC_MAX_PARAMS];
     uint32_t     param_count;
     Expr        *lambda_body;
     Stmt        *fn_body;
@@ -251,6 +265,10 @@ typedef struct EnvScope {
 
 typedef enum ReactBindKind {
     RB_MOVE_TO = 0,
+    RB_MOVE_XY,
+    RB_BIND_COLOR,
+    RB_BIND_FILL,
+    RB_BIND_OPACITY,
     RB_NEXT_TO,
     RB_LINE,
     RB_ARROW,
@@ -277,6 +295,7 @@ typedef struct ScriptCbCtx {
 
 typedef struct ReactBinding {
     AnimScript   *sc;
+    EnvScope     *scope;
     ReactBindKind kind;
     AnimId        target;
     AnimId        ref_mob;
@@ -328,9 +347,13 @@ struct AnimScript {
     bool            in_play;
     AnimSpec        play_specs[SC_MAX_SPECS];
     uint32_t        play_count;
+    int             play_line;
+    uint32_t        component_depth;
 
     uint64_t        rng_state;
     MemBlock       *mem_head;
+    uint32_t        reactive_eval_depth;
+    uint32_t        function_call_depth;
     bool            has_error;
     char            err[SC_MAX_ERR];
 };
@@ -842,6 +865,11 @@ static void parse_call_args(AnimScript *sc, Expr ***out_args, const char ***out_
             advance(sc); /* ':' */
             skip_nl(sc);
         }
+        if (kname) {
+            for (uint32_t j = 0; j < ac; ++j)
+                if (names[j] && strcmp(names[j], kname) == 0)
+                    sc_error(sc, t0.line, "duplicate named argument '%s'", kname);
+        }
         val = parse_expr(sc);
         if (ac < SC_MAX_ARGS)
         {
@@ -849,6 +877,7 @@ static void parse_call_args(AnimScript *sc, Expr ***out_args, const char ***out_
             names[ac] = kname;
             ac++;
         }
+        else sc_error(sc, t0.line, "too many arguments (maximum %d)", SC_MAX_ARGS);
         skip_nl(sc);
         if (!match(sc, TOK_COMMA))
             break;
@@ -1065,6 +1094,8 @@ static Expr *parse_postfix(AnimScript *sc)
                 pe->u.pipe.lhs     = e;
                 pe->u.pipe.fn_name = ft.text;
                 parse_call_args(sc, &pe->u.pipe.args, &pe->u.pipe.arg_names, &pe->u.pipe.arg_count);
+                if (pe->u.pipe.arg_count >= SC_MAX_ARGS)
+                    sc_error(sc, dt.line, "method call accepts at most %d explicit arguments", SC_MAX_ARGS - 1);
                 e = pe;
             }
             else
@@ -1267,12 +1298,84 @@ static bool is_fn_shorthand_ahead(const AnimScript *sc)
     return (i < sc->tok_count && sc->toks[i].kind == TOK_ASSIGN);
 }
 
+static bool keyframes_block_ahead(const AnimScript *sc)
+{
+    uint32_t i = sc->pos + 1u;
+    int depth = 0;
+    while (i < sc->tok_count && sc->toks[i].kind == TOK_NEWLINE) ++i;
+    if (i >= sc->tok_count || sc->toks[i].kind != TOK_LPAREN) return false;
+    for (; i < sc->tok_count; ++i) {
+        TokKind k = sc->toks[i].kind;
+        if (k == TOK_LPAREN) ++depth;
+        else if (k == TOK_RPAREN && --depth == 0) {
+            ++i; while (i < sc->tok_count && sc->toks[i].kind == TOK_NEWLINE) ++i;
+            return i < sc->tok_count && sc->toks[i].kind == TOK_LBRACE;
+        }
+    }
+    return false;
+}
+
 static Stmt *parse_stmt(AnimScript *sc)
 {
     Token t;
     skip_sep(sc);
     t = peek(sc);
 
+    /* Contextual keywords avoid reserving existing identifier names. */
+    if (t.kind == TOK_IDENT && strcmp(t.text, "cue") == 0 &&
+        peek_skip_nl(sc, 1u).kind == TOK_IDENT)
+    {
+        Stmt *st = new_stmt(sc, ST_MARKER, t.line);
+        advance(sc);
+        st->u.marker.name = advance(sc).text;
+        if (match(sc, KW_AT)) st->u.marker.time = parse_expr(sc);
+        return st;
+    }
+    if (t.kind == TOK_IDENT && strcmp(t.text, "keyframes") == 0 &&
+        keyframes_block_ahead(sc))
+    {
+        Stmt *st = new_stmt(sc, ST_KEYFRAMES, t.line);
+        uint32_t cap = 8u, count = 0u;
+        Keyframe *frames = (Keyframe *)sc_alloc(sc, cap * sizeof *frames);
+        advance(sc); expect(sc, TOK_LPAREN, "'(' after keyframes");
+        st->u.keys.target = parse_expr(sc);
+        if (match(sc, TOK_COMMA)) {
+            Token opt = advance(sc);
+            if (opt.kind != TOK_IDENT || strcmp(opt.text, "rate") != 0)
+                sc_error(sc, opt.line, "keyframes: expected rate: option");
+            expect(sc, TOK_COLON, "':' after rate");
+            st->u.keys.rate = parse_expr(sc);
+        }
+        expect(sc, TOK_RPAREN, "')' after keyframes target");
+        skip_nl(sc); expect(sc, TOK_LBRACE, "'{' after keyframes");
+        skip_sep(sc);
+        while (peek(sc).kind != TOK_RBRACE && peek(sc).kind != TOK_EOF && !sc->has_error) {
+            if (!expect(sc, KW_AT, "'at' in keyframes")) break;
+            expect(sc, TOK_LPAREN, "'(' after at");
+            if (count == cap) {
+                Keyframe *next;
+                cap *= 2u;
+                next = (Keyframe *)sc_alloc(sc, (size_t)cap * sizeof *next);
+                memcpy(next, frames, (size_t)count * sizeof *next); frames = next;
+            }
+            frames[count].time = parse_expr(sc);
+            if (match(sc, TOK_COMMA)) {
+                Token opt = advance(sc);
+                if (opt.kind != TOK_IDENT || strcmp(opt.text, "rate") != 0)
+                    sc_error(sc, opt.line, "keyframe: expected rate: option");
+                expect(sc, TOK_COLON, "':' after rate");
+                frames[count].rate = parse_expr(sc);
+            }
+            expect(sc, TOK_RPAREN, "')' after keyframe time");
+            skip_nl(sc);
+            if (peek(sc).kind != TOK_LBRACE) { sc_error(sc, peek(sc).line, "keyframe: expected property bag"); break; }
+            frames[count].values = parse_bag_expr(sc, peek(sc).line);
+            count++; skip_sep(sc);
+        }
+        expect(sc, TOK_RBRACE, "'}' after keyframes");
+        st->u.keys.frames = frames; st->u.keys.count = count;
+        return st;
+    }
     if (t.kind == KW_SCENE)
     {
         Stmt *s = new_stmt(sc, ST_SCENE, t.line);
@@ -1307,7 +1410,9 @@ static Stmt *parse_stmt(AnimScript *sc)
                 {
                     if (peek(sc).kind == TOK_IDENT && peek_skip_nl(sc, 1u).kind == TOK_COLON)
                     {
-                        advance(sc); advance(sc); /* e.g. rate: */
+                        Token kw = advance(sc); advance(sc);
+                        if (strcmp(kw.text, "rate") != 0)
+                            sc_error(sc, kw.line, "play: unknown option '%s' (expected rate)", kw.text);
                     }
                     s->u.play.rate = parse_expr(sc);
                 }
@@ -1324,8 +1429,13 @@ static Stmt *parse_stmt(AnimScript *sc)
                     if (peek(sc).kind == TOK_IDENT && peek_skip_nl(sc, 1u).kind == TOK_COLON)
                     {
                         Token kw = advance(sc); advance(sc);
-                        if (strcmp(kw.text, "rate") == 0) s->u.play.rate = parse_expr(sc);
-                        else s->u.play.lag = parse_expr(sc);
+                        if (strcmp(kw.text, "rate") == 0) {
+                            if (s->u.play.rate) sc_error(sc, kw.line, "lagged: duplicate rate option");
+                            s->u.play.rate = parse_expr(sc);
+                        } else if (strcmp(kw.text, "lag") == 0) {
+                            if (s->u.play.lag) sc_error(sc, kw.line, "lagged: duplicate lag option");
+                            s->u.play.lag = parse_expr(sc);
+                        } else { sc_error(sc, kw.line, "lagged: unknown option '%s' (expected lag or rate)", kw.text); }
                     }
                     else if (!s->u.play.lag) s->u.play.lag = parse_expr(sc);
                     else s->u.play.rate = parse_expr(sc);
@@ -1340,7 +1450,11 @@ static Stmt *parse_stmt(AnimScript *sc)
                 s->u.play.dur = parse_expr(sc);
                 if (match(sc, TOK_COMMA))
                 {
-                    if (peek(sc).kind == TOK_IDENT && peek_skip_nl(sc, 1u).kind == TOK_COLON) { advance(sc); advance(sc); }
+                    if (peek(sc).kind == TOK_IDENT && peek_skip_nl(sc, 1u).kind == TOK_COLON) {
+                        Token kw = advance(sc); advance(sc);
+                        if (strcmp(kw.text, "rate") != 0)
+                            sc_error(sc, kw.line, "sequence: unknown option '%s' (expected rate)", kw.text);
+                    }
                     s->u.play.rate = parse_expr(sc);
                 }
             }
@@ -1353,7 +1467,11 @@ static Stmt *parse_stmt(AnimScript *sc)
             s->u.play.dur  = parse_expr(sc);
             if (match(sc, TOK_COMMA))
             {
-                if (peek(sc).kind == TOK_IDENT && peek_skip_nl(sc, 1u).kind == TOK_COLON) { advance(sc); advance(sc); }
+                if (peek(sc).kind == TOK_IDENT && peek_skip_nl(sc, 1u).kind == TOK_COLON) {
+                    Token kw = advance(sc); advance(sc);
+                    if (strcmp(kw.text, "rate") != 0)
+                        sc_error(sc, kw.line, "at: unknown option '%s' (expected rate)", kw.text);
+                }
                 s->u.play.rate = parse_expr(sc);
             }
         }
@@ -1393,12 +1511,16 @@ static Stmt *parse_stmt(AnimScript *sc)
         s->u.fn.body        = ret;
         return s;
     }
-    if (t.kind == KW_FN)
+    if (t.kind == KW_FN || (t.kind == TOK_IDENT && strcmp(t.text, "component") == 0 &&
+                            peek_skip_nl(sc, 1u).kind == TOK_IDENT))
     {
         Stmt        *s      = new_stmt(sc, ST_FN, t.line);
         const char **params = (const char **)sc_alloc(sc, SC_MAX_PARAMS * sizeof *params);
+        Expr       **defaults = (Expr **)sc_alloc(sc, SC_MAX_PARAMS * sizeof *defaults);
         uint32_t     pc     = 0u;
+        bool         saw_default = false;
         Token        nt;
+        s->u.fn.component = (t.kind == TOK_IDENT);
         advance(sc);
         nt = advance(sc);
         if (nt.kind != TOK_IDENT) { sc_error(sc, t.line, "expected function name"); return s; }
@@ -1409,13 +1531,21 @@ static Stmt *parse_stmt(AnimScript *sc)
         {
             Token pt = advance(sc);
             if (pt.kind != TOK_IDENT) { sc_error(sc, pt.line, "expected param name"); return s; }
-            if (pc < SC_MAX_PARAMS) params[pc++] = pt.text;
+            if (s->u.fn.component)
+                for (uint32_t i = 0; i < pc; ++i)
+                    if (strcmp(params[i], pt.text) == 0) sc_error(sc, pt.line, "component: duplicate parameter '%s'", pt.text);
+            Expr *def = NULL;
+            if (s->u.fn.component && match(sc, TOK_ASSIGN)) { def = parse_expr(sc); saw_default = true; }
+            else if (s->u.fn.component && saw_default) sc_error(sc, pt.line, "component: required parameter cannot follow a default");
+            if (pc < SC_MAX_PARAMS) { params[pc] = pt.text; defaults[pc] = def; pc++; }
+            else if (s->u.fn.component) sc_error(sc, pt.line, "component has too many parameters (max %d)", SC_MAX_PARAMS);
             skip_nl(sc);
             if (!match(sc, TOK_COMMA)) break;
             skip_nl(sc);
         }
         expect(sc, TOK_RPAREN, "')'");
         s->u.fn.params      = params;
+        s->u.fn.defaults    = defaults;
         s->u.fn.param_count = pc;
         s->u.fn.body        = parse_block(sc);
         return s;
@@ -1490,6 +1620,12 @@ static Stmt *parse_stmt(AnimScript *sc)
 
     {
         Expr *e = parse_expr(sc);
+        if (match(sc, TOK_REACT)) {
+            Stmt *st = new_stmt(sc, ST_PROPERTY_BIND, e->line);
+            if (e->kind != EX_FIELD) sc_error(sc, e->line, "binding target must be an object property");
+            st->u.binding.lhs = e; st->u.binding.rhs = parse_expr(sc);
+            return st;
+        }
         if (match(sc, TOK_ARROW))
         {
             Stmt *s = new_stmt(sc, ST_ARROW_CUE, e->line);
@@ -1570,6 +1706,28 @@ static void env_set_local(AnimScript *sc, EnvScope *e, const char *name, Val v)
     slot->val         = v;
 }
 
+static void env_set_reactive_local(AnimScript *sc, EnvScope *scope, const char *name,
+                                   Val v, bool is_reactive, Expr *expr)
+{
+    VarSlot *slot = env_find_local(scope, name);
+    if (!slot) slot = env_alloc_slot(sc, scope, name);
+    slot->val = v; slot->is_reactive = is_reactive; slot->react_expr = expr;
+}
+
+/* Components capture per-instance locals for callbacks. The global scope stays live. */
+static EnvScope *capture_component_scope(AnimScript *sc, EnvScope *scope)
+{
+    EnvScope *out;
+    if (!scope || scope == sc->global) return sc->global;
+    out = env_push(sc, capture_component_scope(sc, scope->parent));
+    if (scope->count) {
+        out->cap = out->count = scope->count;
+        out->vars = (VarSlot *)sc_alloc(sc, (size_t)scope->count * sizeof *out->vars);
+        memcpy(out->vars, scope->vars, (size_t)scope->count * sizeof *out->vars);
+    }
+    return out;
+}
+
 /* --------------------------------------------------------- Value Utilities */
 
 static Val val_nil(void)                   { return (Val){ .kind = VAL_NIL }; }
@@ -1602,10 +1760,22 @@ static bool as_bool(AnimScript *sc, Val v)
     return v.kind != VAL_NIL;
 }
 
+static bool is_vector_like(Val v)
+{
+    if (v.kind == VAL_VEC) return true;
+    if (v.kind != VAL_LIST || (v.u.list.count != 2u && v.u.list.count != 3u)) return false;
+    for (uint32_t i = 0; i < v.u.list.count; ++i)
+        if (v.u.list.items[i].kind != VAL_NUM && v.u.list.items[i].kind != VAL_TRACKER) return false;
+    return true;
+}
 static AnimVec3 as_vec(AnimScript *sc, Val v, AnimVec3 def_v)
 {
     if (v.kind == VAL_VEC) return v.u.vec;
     if (v.kind == VAL_MOB) return anim_center(sc->scene, v.u.mob);
+    if (v.kind == VAL_LIST && is_vector_like(v))
+        return ANIM_V3((float)as_num(sc, v.u.list.items[0], 0.0),
+                       (float)as_num(sc, v.u.list.items[1], 0.0),
+                       v.u.list.count == 3u ? (float)as_num(sc, v.u.list.items[2], 0.0) : 0.0f);
     return def_v;
 }
 
@@ -1627,11 +1797,14 @@ static AnimId as_mob(Val v)
     return ANIM_ID_NIL;
 }
 
-static AnimRateKind as_rate(Val v, AnimRateKind def_r)
+static AnimRateKind checked_rate(AnimScript *sc, Val v, int line)
 {
-    if (v.kind == VAL_RATE) return v.u.rate;
-    if (v.kind == VAL_NUM)  return (AnimRateKind)(int)v.u.num;
-    return def_r;
+    if (v.kind == VAL_RATE && v.u.rate >= ANIM_RATE_LINEAR && v.u.rate <= ANIM_RATE_EASE_IN_OUT_BACK) return v.u.rate;
+    if (v.kind == VAL_NUM && isfinite(v.u.num) && v.u.num >= ANIM_RATE_LINEAR &&
+        v.u.num <= ANIM_RATE_EASE_IN_OUT_BACK && floor(v.u.num) == v.u.num)
+        return (AnimRateKind)(int)v.u.num;
+    sc_error(sc, line, "rate must be a known easing value (for example linear or smooth)");
+    return ANIM_RATE_SMOOTH;
 }
 
 static bool bag_get(const ValBag *b, const char *key, Val *out)
@@ -1684,7 +1857,8 @@ static void collect_stmt_deps(AnimScript *sc, const Stmt *st,
                               int depth)
 {
     uint32_t i;
-    if (!st || depth > 16) return;
+    if (!st || sc->has_error) return;
+    if (depth > 64) { sc_error(sc, st->line, "reactive dependency scan exceeds 64 levels"); return; }
     switch (st->kind)
     {
         case ST_EXPR:
@@ -1700,6 +1874,10 @@ static void collect_stmt_deps(AnimScript *sc, const Stmt *st,
         case ST_BLOCK:
             for (i = 0u; i < st->u.block.count; ++i)
                 collect_stmt_deps(sc, st->u.block.items[i], out_trks, io_tc, cap_t, out_mobs, io_mc, cap_m, depth + 1);
+            break;
+        case ST_FOR_LIST:
+            collect_reactive_deps(sc, st->u.for_l.list, out_trks, io_tc, cap_t, out_mobs, io_mc, cap_m, depth + 1);
+            collect_stmt_deps(sc, st->u.for_l.body, out_trks, io_tc, cap_t, out_mobs, io_mc, cap_m, depth + 1);
             break;
         case ST_IF:
             collect_reactive_deps(sc, st->u.ifs.cond, out_trks, io_tc, cap_t, out_mobs, io_mc, cap_m, depth + 1);
@@ -1717,8 +1895,8 @@ static void collect_reactive_deps(AnimScript *sc, const Expr *e,
                                   int depth)
 {
     uint32_t i;
-    if (!e || depth > 16)
-        return;
+    if (!e || sc->has_error) return;
+    if (depth > 64) { sc_error(sc, e->line, "reactive dependency scan exceeds 64 levels"); return; }
 
     switch (e->kind)
     {
@@ -1732,16 +1910,20 @@ static void collect_reactive_deps(AnimScript *sc, const Expr *e,
                     bool dup = false;
                     for (i = 0u; i < *io_tc; ++i)
                         if (out_trks[i].index == vs->val.u.tracker.index) { dup = true; break; }
-                    if (!dup && *io_tc < cap_t)
-                        out_trks[(*io_tc)++] = vs->val.u.tracker;
+                    if (!dup) {
+                        if (*io_tc >= cap_t) sc_error(sc, e->line, "reactive expression exceeds %u tracker dependencies", cap_t);
+                        else out_trks[(*io_tc)++] = vs->val.u.tracker;
+                    }
                 }
                 else if (vs->val.kind == VAL_MOB && ANIM_ID_VALID(vs->val.u.mob))
                 {
                     bool dup = false;
                     for (i = 0u; i < *io_mc; ++i)
                         if (out_mobs[i].index == vs->val.u.mob.index) { dup = true; break; }
-                    if (!dup && *io_mc < cap_m)
-                        out_mobs[(*io_mc)++] = vs->val.u.mob;
+                    if (!dup) {
+                        if (*io_mc >= cap_m) sc_error(sc, e->line, "reactive expression exceeds %u object dependencies", cap_m);
+                        else out_mobs[(*io_mc)++] = vs->val.u.mob;
+                    }
                 }
                 if (vs->is_reactive && vs->react_expr)
                     collect_reactive_deps(sc, vs->react_expr, out_trks, io_tc, cap_t, out_mobs, io_mc, cap_m, depth + 1);
@@ -1762,6 +1944,10 @@ static void collect_reactive_deps(AnimScript *sc, const Expr *e,
         case EX_VEC:
             for (i = 0u; i < e->u.list.count; ++i)
                 collect_reactive_deps(sc, e->u.list.items[i], out_trks, io_tc, cap_t, out_mobs, io_mc, cap_m, depth + 1);
+            break;
+        case EX_BAG:
+            for (i = 0u; i < e->u.bag.count; ++i)
+                collect_reactive_deps(sc, e->u.bag.fields[i].val, out_trks, io_tc, cap_t, out_mobs, io_mc, cap_m, depth + 1);
             break;
         case EX_RANGE:
             collect_reactive_deps(sc, e->u.range.lo, out_trks, io_tc, cap_t, out_mobs, io_mc, cap_m, depth + 1);
@@ -1798,13 +1984,59 @@ static void collect_reactive_deps(AnimScript *sc, const Expr *e,
     }
 }
 
+/* Detect cycles in newly defined reactive variables before evaluation can
+ * recursively follow them. Object-property cycles are checked separately. */
+static bool expr_refs_name(AnimScript *sc, const Expr *e, const char *name, int depth)
+{
+    if (!e || depth > 64) return false;
+    switch (e->kind) {
+        case EX_IDENT: {
+            VarSlot *v;
+            if (strcmp(e->u.ident.name, name) == 0) return true;
+            v = env_find(sc->cur_env, e->u.ident.name);
+            return v && v->is_reactive && v->react_expr && expr_refs_name(sc, v->react_expr, name, depth + 1);
+        }
+        case EX_VEC: case EX_LIST:
+            for (uint32_t i = 0; i < e->u.list.count; ++i)
+                if (expr_refs_name(sc, e->u.list.items[i], name, depth + 1)) return true;
+            return false;
+        case EX_BAG:
+            for (uint32_t i = 0; i < e->u.bag.count; ++i)
+                if (expr_refs_name(sc, e->u.bag.fields[i].val, name, depth + 1)) return true;
+            return false;
+        case EX_RANGE:
+            return expr_refs_name(sc, e->u.range.lo, name, depth + 1) ||
+                   expr_refs_name(sc, e->u.range.hi, name, depth + 1) ||
+                   expr_refs_name(sc, e->u.range.step, name, depth + 1);
+        case EX_UNARY: return expr_refs_name(sc, e->u.unary.rhs, name, depth + 1);
+        case EX_BINARY: case EX_PAIR:
+            return expr_refs_name(sc, e->u.binary.lhs, name, depth + 1) ||
+                   expr_refs_name(sc, e->u.binary.rhs, name, depth + 1);
+        case EX_INDEX:
+            return expr_refs_name(sc, e->u.index.obj, name, depth + 1) ||
+                   expr_refs_name(sc, e->u.index.idx, name, depth + 1);
+        case EX_FIELD: return expr_refs_name(sc, e->u.field.obj, name, depth + 1);
+        case EX_CALL:
+            if (expr_refs_name(sc, e->u.call.callee, name, depth + 1)) return true;
+            for (uint32_t i = 0; i < e->u.call.arg_count; ++i)
+                if (expr_refs_name(sc, e->u.call.args[i], name, depth + 1)) return true;
+            return false;
+        case EX_PIPE:
+            if (expr_refs_name(sc, e->u.pipe.lhs, name, depth + 1)) return true;
+            for (uint32_t i = 0; i < e->u.pipe.arg_count; ++i)
+                if (expr_refs_name(sc, e->u.pipe.args[i], name, depth + 1)) return true;
+            return false;
+        default: return false;
+    }
+}
+
 static bool expr_is_reactive(AnimScript *sc, const Expr *e)
 {
     AnimTrackerId trks[ANIM_MAX_DEPS];
     AnimId        mobs[ANIM_MAX_DEPS];
     uint32_t      tc = 0u, mc = 0u;
     collect_reactive_deps(sc, e, trks, &tc, ANIM_MAX_DEPS, mobs, &mc, ANIM_MAX_DEPS, 0);
-    return tc > 0u;
+    return tc > 0u || mc > 0u;
 }
 
 /* --------------------------------------------------------------- Evaluator */
@@ -1816,25 +2048,27 @@ static Val invoke_script_fn(AnimScript *sc, ScriptFn *fn, const Val *args, uint3
 {
     EnvScope *prev = sc->cur_env;
     VarSlot   local_slots[64];
-    EnvScope  loc  = { .vars = local_slots, .count = 0u, .cap = 64u, .parent = sc->global };
+    EnvScope  local = { .vars = local_slots, .count = 0u, .cap = 64u, .parent = sc->global };
+    EnvScope *loc = fn->is_component ? env_push(sc, sc->global) : &local;
     uint32_t  i;
     Val       res  = val_nil();
     uint32_t  prev_depth = sc->loop_depth;
     bool      prev_break = sc->breaking;
     bool      prev_cont  = sc->continuing;
+    if (sc->function_call_depth >= 24u) {
+        sc_error(sc, line, "function call depth exceeds 24"); return val_nil();
+    }
+    sc->function_call_depth++;
     sc->loop_depth = 0u;
     sc->breaking   = false;
     sc->continuing = false;
 
     for (i = 0u; i < fn->param_count && i < 64u; ++i)
     {
-        local_slots[i].name        = fn->params[i];
-        local_slots[i].is_reactive = false;
-        local_slots[i].react_expr  = NULL;
-        local_slots[i].val         = (i < arg_count) ? args[i] : val_nil();
-        loc.count++;
+        env_set_local(sc, loc, fn->params[i], (i < arg_count) ? args[i] : val_nil());
     }
-    sc->cur_env = &loc;
+    sc->cur_env = loc;
+    if (fn->is_component) sc->component_depth++;
     if (fn->is_lambda && fn->lambda_body)
     {
         res = eval_expr(sc, fn->lambda_body);
@@ -1850,12 +2084,63 @@ static Val invoke_script_fn(AnimScript *sc, ScriptFn *fn, const Val *args, uint3
         sc->returning = prev_ret;
         sc->ret_val   = prev_rv;
     }
+    if (fn->is_component) {
+        sc->component_depth--;
+        if (!sc->has_error && res.kind != VAL_MOB)
+            sc_error(sc, line, "component must return a mobject (for example, return group(...))");
+    }
     sc->cur_env    = prev;
     sc->loop_depth = prev_depth;
     sc->breaking   = prev_break;
     sc->continuing = prev_cont;
-    (void)line;
+    sc->function_call_depth--;
     return res;
+}
+
+static Val invoke_checked(AnimScript *sc, ScriptFn *fn, const Val *args,
+                          const char *const *names, uint32_t count, int line)
+{
+    if (fn->is_component) {
+        Val ordered[SC_MAX_PARAMS]; bool supplied[SC_MAX_PARAMS] = {false};
+        uint32_t next = 0; bool seen_named = false;
+        VarSlot local_slots[SC_MAX_PARAMS];
+        EnvScope local = { .vars = local_slots, .count = 0u, .cap = SC_MAX_PARAMS, .parent = sc->global };
+        EnvScope *previous = sc->cur_env;
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t j;
+            if (names && names[i]) {
+                seen_named = true;
+                for (j = 0; j < fn->param_count && strcmp(fn->params[j], names[i]) != 0; ++j) {}
+                if (j == fn->param_count) {
+                    sc_error(sc, line, "component: unknown argument '%s'", names[i]); return val_nil();
+                }
+            } else {
+                if (seen_named) { sc_error(sc, line, "component: positional arguments must precede named arguments"); return val_nil(); }
+                j = next++;
+                if (j >= fn->param_count) { sc_error(sc, line, "component: too many arguments (maximum %u)", fn->param_count); return val_nil(); }
+            }
+            if (supplied[j]) { sc_error(sc, line, "component: argument '%s' supplied more than once", fn->params[j]); return val_nil(); }
+            supplied[j] = true; ordered[j] = args[i];
+        }
+        if (sc->function_call_depth >= 24u) {
+            sc_error(sc, line, "function call depth exceeds 24"); return val_nil();
+        }
+        sc->function_call_depth++;
+        sc->cur_env = &local;
+        for (uint32_t i = 0; i < fn->param_count; ++i) {
+            if (!supplied[i]) {
+                if (!fn->defaults[i]) { sc_error(sc, line, "component: missing required argument '%s'", fn->params[i]); break; }
+                ordered[i] = eval_expr(sc, fn->defaults[i]);
+                if (sc->has_error) break;
+            }
+            env_set_local(sc, &local, fn->params[i], ordered[i]);
+        }
+        sc->cur_env = previous;
+        sc->function_call_depth--;
+        if (sc->has_error) return val_nil();
+        return invoke_script_fn(sc, fn, ordered, fn->param_count, line);
+    }
+    return invoke_script_fn(sc, fn, args, count, line);
 }
 
 static float cb_scalar_fn(float x, void *user);
@@ -1891,13 +2176,34 @@ static void script_reactive_updater(AnimScene *s, AnimId target, float dt, void 
     EnvScope     *prev = sc->cur_env;
     (void)dt;
     sc->scene   = s;
-    sc->cur_env = sc->global;
+    sc->cur_env = rb->scope ? rb->scope : sc->global;
 
     switch (rb->kind)
     {
         case RB_MOVE_TO:
             if (rb->e0)
                 anim_move_to(s, target, as_vec(sc, eval_expr(sc, rb->e0), ANIM_ORIGIN));
+            break;
+        case RB_MOVE_XY:
+        {
+            float x = (float)as_num(sc, eval_expr(sc, rb->e0), 0.0);
+            float y = (float)as_num(sc, eval_expr(sc, rb->e1), 0.0);
+            float z = rb->e2 ? (float)as_num(sc, eval_expr(sc, rb->e2), 0.0) : 0.0f;
+            anim_move_to(s, target, ANIM_V3(x, y, z));
+            break;
+        }
+        case RB_BIND_COLOR:
+            anim_set_color(s, target, as_col(eval_expr(sc, rb->e0), ANIM_WHITE), true);
+            break;
+        case RB_BIND_FILL:
+        {
+            AnimColor color = as_col(eval_expr(sc, rb->e0), ANIM_WHITE);
+            if (rb->e1) color.a *= (float)as_num(sc, eval_expr(sc, rb->e1), 1.0);
+            anim_set_fill(s, target, color, true);
+            break;
+        }
+        case RB_BIND_OPACITY:
+            anim_set_opacity(s, target, (float)as_num(sc, eval_expr(sc, rb->e0), 1.0), true);
             break;
         case RB_NEXT_TO:
             if (ANIM_ID_VALID(rb->ref_mob))
@@ -2065,6 +2371,18 @@ static void script_reactive_updater(AnimScene *s, AnimId target, float dt, void 
     sc->cur_env = prev;
 }
 
+static bool add_reference_dep(AnimScript *sc, AnimId ref, AnimId *mobs, uint32_t *count, int line)
+{
+    if (!ANIM_ID_VALID(ref)) return true;
+    for (uint32_t i = 0; i < *count; ++i) if (mobs[i].index == ref.index) return true;
+    if (*count >= ANIM_MAX_DEPS) {
+        sc_error(sc, line, "reactive expression exceeds %d object dependencies", ANIM_MAX_DEPS);
+        return false;
+    }
+    mobs[(*count)++] = ref;
+    return true;
+}
+
 static void attach_react_plot(AnimScript *sc, AnimId target, ReactBindKind kind,
                               AnimId ref_mob, ScriptCbCtx *cb_ctx,
                               const Expr *e0, const Expr *e1, const Expr *e2, const Expr *e3,
@@ -2090,11 +2408,11 @@ static void attach_react_plot(AnimScript *sc, AnimId target, ReactBindKind kind,
     if (tc == 0u)
         return;
 
-    if (ANIM_ID_VALID(ref_mob) && mc < ANIM_MAX_DEPS)
-        mobs[mc++] = ref_mob;
+    if (sc->has_error || !add_reference_dep(sc, ref_mob, mobs, &mc, e0 ? e0->line : 1)) return;
 
     rb = (ReactBinding *)sc_alloc(sc, sizeof *rb);
     rb->sc      = sc;
+    rb->scope   = capture_component_scope(sc, sc->cur_env);
     rb->kind    = kind;
     rb->target  = target;
     rb->ref_mob = ref_mob;
@@ -2115,6 +2433,87 @@ static void attach_react_plot(AnimScript *sc, AnimId target, ReactBindKind kind,
     anim_add_updater(sc->scene, target, script_reactive_updater, rb, mobs, mc, trks, tc);
 }
 
+/* Prevent object dependency cycles before they reach the engine's DAG sorter. */
+static bool updater_reaches(const AnimScene *scene, uint32_t from, uint32_t target,
+                            bool *visited)
+{
+    uint32_t i, j;
+    if (from == target) return true;
+    for (i = 0u; i < scene->updater_count; ++i) {
+        const UpdaterEntry *u = &scene->updaters[i];
+        if (!u->active || u->target_idx != from || visited[i]) continue;
+        visited[i] = true;
+        for (j = 0u; j < u->dep_mob_count; ++j)
+            if (updater_reaches(scene, u->dep_mobs[j], target, visited)) return true;
+    }
+    return false;
+}
+/* Only touch updaters owned by this interpreter. Snapshot copies retain their
+ * own updater entries, so earlier timeline segments keep their old binding. */
+static bool property_kind_matches(ReactBindKind actual, ReactBindKind requested)
+{
+    if (requested == RB_MOVE_TO)
+        return actual == RB_MOVE_TO || actual == RB_MOVE_XY || actual == RB_NEXT_TO;
+    if (requested == RB_BIND_COLOR || requested == RB_BIND_FILL)
+        return actual == RB_BIND_COLOR || actual == RB_BIND_FILL;
+    return actual == requested;
+}
+static void clear_property_bindings(AnimScript *sc, AnimId target, ReactBindKind kind)
+{
+    AnimScene *s = sc->scene;
+    for (uint32_t i = 0; i < s->updater_count; ++i) {
+        UpdaterEntry *u = &s->updaters[i];
+        if (u->active && u->target_idx == target.index && u->fn == script_reactive_updater && u->user) {
+            ReactBinding *rb = (ReactBinding *)u->user;
+            if (rb->sc == sc && rb->target.gen == target.gen && property_kind_matches(rb->kind, kind)) {
+                u->active = false;
+                s->updater_dirty = true;
+            }
+        }
+    }
+}
+
+static bool binding_deps_valid(AnimScript *sc, AnimId target, const AnimId *mobs,
+                               uint32_t count, int line)
+{
+    bool visited[ANIM_MAX_UPDATERS] = {0};
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (updater_reaches(sc->scene, mobs[i].index, target.index, visited)) {
+            sc_error(sc, line, "reactive object dependency cycle"); return false;
+        }
+    }
+    if (sc->scene->updater_count >= ANIM_MAX_UPDATERS) {
+        bool free_slot = false;
+        for (uint32_t i = 0; i < sc->scene->updater_count; ++i)
+            if (!sc->scene->updaters[i].active) { free_slot = true; break; }
+        if (!free_slot) { sc_error(sc, line, "reactive updater limit reached"); return false; }
+    }
+    return true;
+}
+
+static void register_property_updater(AnimScene *s, AnimId target, ReactBinding *rb,
+                                      const AnimId *mobs, uint32_t mc,
+                                      const AnimTrackerId *trks, uint32_t tc)
+{
+    if (s->updater_count < ANIM_MAX_UPDATERS) {
+        anim_add_updater(s, target, script_reactive_updater, rb, mobs, mc, trks, tc);
+        return;
+    }
+    for (uint32_t i = 0; i < s->updater_count; ++i) {
+        UpdaterEntry *u = &s->updaters[i];
+        if (!u->active) {
+            memset(u, 0, sizeof *u);
+            u->active = true; u->target_idx = target.index;
+            u->fn = script_reactive_updater; u->user = rb; u->order = s->updater_seq++;
+            u->dep_mob_count = mc; u->dep_tracker_count = tc;
+            for (uint32_t j = 0; j < mc; ++j) u->dep_mobs[j] = mobs[j].index;
+            for (uint32_t j = 0; j < tc; ++j) u->dep_trackers[j] = trks[j].index;
+            s->updater_dirty = true;
+            return;
+        }
+    }
+}
+
 static void attach_react(AnimScript *sc, AnimId target, ReactBindKind kind,
                          const Expr *e0, const Expr *e1, const Expr *e2,
                          AnimId ref_mob, AnimVec3 dir, float f0, float f1)
@@ -2127,13 +2526,14 @@ static void attach_react(AnimScript *sc, AnimId target, ReactBindKind kind,
     collect_reactive_deps(sc, e0, trks, &tc, ANIM_MAX_DEPS, mobs, &mc, ANIM_MAX_DEPS, 0);
     collect_reactive_deps(sc, e1, trks, &tc, ANIM_MAX_DEPS, mobs, &mc, ANIM_MAX_DEPS, 0);
     collect_reactive_deps(sc, e2, trks, &tc, ANIM_MAX_DEPS, mobs, &mc, ANIM_MAX_DEPS, 0);
-    if (ANIM_ID_VALID(ref_mob) && mc < ANIM_MAX_DEPS)
-        mobs[mc++] = ref_mob;
-    if (tc == 0u && !ANIM_ID_VALID(ref_mob))
+    if (sc->has_error || !add_reference_dep(sc, ref_mob, mobs, &mc, e0 ? e0->line : 1)) return;
+    if (tc == 0u && mc == 0u)
         return;
+    if (!binding_deps_valid(sc, target, mobs, mc, e0 ? e0->line : 1)) return;
 
     rb = (ReactBinding *)sc_alloc(sc, sizeof *rb);
     rb->sc      = sc;
+    rb->scope   = capture_component_scope(sc, sc->cur_env);
     rb->kind    = kind;
     rb->target  = target;
     rb->ref_mob = ref_mob;
@@ -2143,7 +2543,7 @@ static void attach_react(AnimScript *sc, AnimId target, ReactBindKind kind,
     rb->dir     = dir;
     rb->f0      = f0;
     rb->f1      = f1;
-    anim_add_updater(sc->scene, target, script_reactive_updater, rb, mobs, mc, trks, tc);
+    register_property_updater(sc->scene, target, rb, mobs, mc, trks, tc);
 }
 
 /* C callback adapters for script functions/lambdas */
@@ -2324,8 +2724,12 @@ static void ensure_in_scene(AnimScript *sc, AnimId id)
 
 static void push_play_spec(AnimScript *sc, AnimSpec sp)
 {
-    if (sc->in_play && sc->play_count < SC_MAX_SPECS)
-        sc->play_specs[sc->play_count++] = sp;
+    if (!sc->in_play) return;
+    if (sc->play_count >= SC_MAX_SPECS) {
+        sc_error(sc, sc->play_line, "play block exceeds %d animation specs", SC_MAX_SPECS);
+        return;
+    }
+    sc->play_specs[sc->play_count++] = sp;
 }
 
 static bool str_eq(const char *a, const char *b) { return strcmp(a, b) == 0; }
@@ -2369,10 +2773,40 @@ static void push_play_spec_ex(AnimScript *sc, AnimSpec sp, const char *const *ar
 {
     Val vr, vl;
     if (arg_get(arg_names, args, NULL, ac, 99u, "rate", &vr, NULL))
-        sp = anim_spec_with_rate(sp, as_rate(vr, ANIM_RATE_SMOOTH));
+        sp = anim_spec_with_rate(sp, checked_rate(sc, vr, sc->play_line));
     if (arg_get(arg_names, args, NULL, ac, 99u, "lag", &vl, NULL))
         sp = anim_spec_with_lag(sp, (float)as_num(sc, vl, -1.0));
     push_play_spec(sc, sp);
+}
+
+/* Apply a simple single-target animation to either one object or a list. */
+static void push_target_value(AnimScript *sc, const char *name, Val target,
+                              AnimSpec (*make_spec)(AnimId), const char *const *arg_names,
+                              const Val *args, uint32_t ac, int line)
+{
+    if (target.kind == VAL_LIST) {
+        for (uint32_t j = 0; j < target.u.list.count; ++j)
+            push_target_value(sc, name, target.u.list.items[j], make_spec, arg_names, args, ac, line);
+    } else if (target.kind == VAL_MOB && ANIM_ID_VALID(target.u.mob)) {
+        push_play_spec_ex(sc, make_spec(target.u.mob), arg_names, args, ac);
+    } else sc_error(sc, line, "%s: expected a mobject or list of mobjects", name);
+}
+
+static Val play_targets(AnimScript *sc, const char *name, AnimSpec (*make_spec)(AnimId),
+                        const char *const *arg_names, const Val *args, uint32_t ac, int line)
+{
+    bool target_seen = false;
+    for (uint32_t i = 0; i < ac; ++i) {
+        if (arg_names[i]) {
+            if (strcmp(arg_names[i], "rate") && strcmp(arg_names[i], "lag"))
+                sc_error(sc, line, "%s: unknown option '%s' (expected rate or lag)", name, arg_names[i]);
+        } else {
+            target_seen = true;
+            push_target_value(sc, name, args[i], make_spec, arg_names, args, ac, line);
+        }
+    }
+    if (!target_seen) sc_error(sc, line, "%s: expected at least one target", name);
+    return val_nil();
 }
 
 /* ------------------------------------------- Composable reveal DSL helpers */
@@ -2474,6 +2908,39 @@ static bool dsl_reveal_name_kind(const char *name, AnimRevealKind *out)
     if (str_eq(name, "wavefront") || str_eq(name, "wave")) { *out = ANIM_REVEAL_KIND_WAVEFRONT; return true; }
     if (str_eq(name, "noise") || str_eq(name, "dissolve")) { *out = ANIM_REVEAL_KIND_NOISE; return true; }
     if (str_eq(name, "voronoi") || str_eq(name, "seeds"))   { *out = ANIM_REVEAL_KIND_VORONOI; return true; }
+    return false;
+}
+
+/* Shared strict argument binding for the documented 3D primitives. */
+static bool numeric_options(AnimScript *sc, const char *name, const char *const *arg_names,
+                            const Val *args, uint32_t ac, const char *const *keys,
+                            double *values, uint32_t n, int line)
+{
+    bool present[4] = {false}; uint32_t pos = 0;
+    for (uint32_t i = 0; i < ac; ++i) {
+        uint32_t j;
+        if (arg_names[i]) {
+            for (j = 0; j < n && strcmp(keys[j], arg_names[i]) != 0; ++j) {}
+            if (j == n) { sc_error(sc, line, "%s: unknown argument '%s'", name, arg_names[i]); return false; }
+        } else {
+            j = pos++;
+            if (j >= n) { sc_error(sc, line, "%s: too many arguments", name); return false; }
+        }
+        if (present[j]) { sc_error(sc, line, "%s: argument '%s' supplied more than once", name, keys[j]); return false; }
+        if (args[i].kind != VAL_NUM && args[i].kind != VAL_TRACKER) {
+            sc_error(sc, line, "%s: argument '%s' must be numeric", name, keys[j]); return false;
+        }
+        double x = as_num(sc, args[i], NAN);
+        if (!isfinite(x) || x < FLT_MIN || x > FLT_MAX) { sc_error(sc, line, "%s: argument '%s' must be finite and positive", name, keys[j]); return false; }
+        values[j] = x; present[j] = true;
+    }
+    return true;
+}
+static bool mesh_steps_valid(AnimScript *sc, const char *name, const char *key,
+                             double value, unsigned lo, unsigned hi, int line)
+{
+    if (floor(value) == value && value >= lo && value <= hi) return true;
+    sc_error(sc, line, "%s: %s must be an integer from %u to %u", name, key, lo, hi);
     return false;
 }
 
@@ -2625,6 +3092,67 @@ static Val eval_builtin(AnimScript *sc, const char *name, const Expr *const *raw
     }
     if (str_eq(name, "lerp_color") && ac >= 3)
         return val_col(anim_color_lerp_oklab(as_col(args[0], ANIM_WHITE), as_col(args[1], ANIM_WHITE), (float)as_num(sc, args[2], 0.5)));
+
+    if (str_eq(name, "unbind")) {
+        ReactBindKind kind;
+        if (sc->in_play) { sc_error(sc, line, "unbind: use outside a play block"); return val_nil(); }
+        if (ac != 2 || arg_names[0] || arg_names[1] || args[0].kind != VAL_MOB ||
+            !ANIM_ID_VALID(args[0].u.mob) || args[1].kind != VAL_STR) {
+            sc_error(sc, line, "unbind: expected (mobject, property string)"); return val_nil();
+        }
+        if (str_eq(args[1].u.str, "pos")) kind = RB_MOVE_TO;
+        else if (str_eq(args[1].u.str, "color")) kind = RB_BIND_COLOR;
+        else if (str_eq(args[1].u.str, "fill")) kind = RB_BIND_FILL;
+        else if (str_eq(args[1].u.str, "opacity")) kind = RB_BIND_OPACITY;
+        else { sc_error(sc, line, "unbind: property must be pos, color, fill or opacity"); return val_nil(); }
+        clear_property_bindings(sc, args[0].u.mob, kind);
+        return args[0];
+    }
+
+    if (str_eq(name, "style")) {
+        Val vfill = val_nil(), vstroke = val_nil(), vwidth = val_nil(), vopacity = val_nil();
+        bool has_fill = false, has_stroke = false, has_width = false, has_opacity = false;
+        Val target;
+        if (!ac || arg_names[0]) { sc_error(sc, line, "style: first argument must be a mobject or list"); return val_nil(); }
+        target = args[0];
+        for (uint32_t i = 1; i < ac; ++i) {
+            const char *k = arg_names[i];
+            if (!k) { sc_error(sc, line, "style: use named options after target"); return val_nil(); }
+            if (str_eq(k, "fill")) { vfill = args[i]; has_fill = true; }
+            else if (str_eq(k, "stroke")) { vstroke = args[i]; has_stroke = true; }
+            else if (str_eq(k, "stroke_width")) { vwidth = args[i]; has_width = true; }
+            else if (str_eq(k, "opacity")) { vopacity = args[i]; has_opacity = true; }
+            else { sc_error(sc, line, "style: unknown option '%s'", k); return val_nil(); }
+        }
+        if ((has_fill && vfill.kind != VAL_COL) || (has_stroke && vstroke.kind != VAL_COL) ||
+            (has_width && vwidth.kind != VAL_NUM && vwidth.kind != VAL_TRACKER) ||
+            (has_opacity && vopacity.kind != VAL_NUM && vopacity.kind != VAL_TRACKER)) {
+            sc_error(sc, line, "style: fill/stroke require colors; opacity/stroke_width require numbers"); return val_nil();
+        }
+        if (sc->in_play) { sc_error(sc, line, "style: use outside a play block"); return val_nil(); }
+        for (uint32_t i = 0; i < ac; ++i)
+            if (i > 0 && raw_args[i] && expr_is_reactive(sc, raw_args[i])) {
+                sc_error(sc, line, "style: reactive options are not supported; use property bindings"); return val_nil();
+            }
+        if (target.kind != VAL_MOB && target.kind != VAL_LIST) {
+            sc_error(sc, line, "style: target must be a mobject or list of mobjects"); return val_nil();
+        }
+        uint32_t n = target.kind == VAL_LIST ? target.u.list.count : 1u;
+        for (uint32_t i = 0; i < n; ++i) {
+            Val v = target.kind == VAL_LIST ? target.u.list.items[i] : target;
+            if (v.kind != VAL_MOB || !ANIM_ID_VALID(v.u.mob)) {
+                sc_error(sc, line, "style: list must contain only mobjects"); return val_nil();
+            }
+        }
+        for (uint32_t i = 0; i < n; ++i) {
+            AnimId id = target.kind == VAL_LIST ? target.u.list.items[i].u.mob : target.u.mob;
+            if (has_fill) anim_set_fill(s, id, vfill.u.col, true);
+            if (has_stroke) anim_set_stroke(s, id, vstroke.u.col, has_width ? (float)as_num(sc, vwidth, 0) : 2.0f, true);
+            else if (has_width) set_stroke_width_rec(s, id, (float)as_num(sc, vwidth, 0));
+            if (has_opacity) anim_set_opacity(s, id, (float)as_num(sc, vopacity, 1), true);
+        }
+        return target;
+    }
 
     /* ---- Scene & Layout ---- */
     if (str_eq(name, "show"))
@@ -3514,27 +4042,37 @@ static Val eval_builtin(AnimScript *sc, const char *name, const Expr *const *raw
         return val_mob(anim_dimension_line(s, a, b, off, lbl, fp, col));
     }
     /* ---- 3D Solids ---- */
-    if (str_eq(name, "sphere"))
-        return val_mob(anim_sphere(s, ac >= 1 ? (float)as_num(sc, args[0], 1.0) : 1.0f,
-                                   ac >= 2 ? (uint32_t)as_num(sc, args[1], 28.0) : 28u,
-                                   ac >= 3 ? (uint32_t)as_num(sc, args[2], 18.0) : 18u));
-    if (str_eq(name, "torus"))
-        return val_mob(anim_torus(s, ac >= 1 ? (float)as_num(sc, args[0], 1.2) : 1.2f,
-                                  ac >= 2 ? (float)as_num(sc, args[1], 0.4) : 0.4f,
-                                  ac >= 3 ? (uint32_t)as_num(sc, args[2], 32.0) : 32u,
-                                  ac >= 4 ? (uint32_t)as_num(sc, args[3], 18.0) : 18u));
-    if (str_eq(name, "cube"))
-        return val_mob(anim_cube(s, ac >= 1 ? (float)as_num(sc, args[0], 1.5) : 1.5f));
+    if (str_eq(name, "sphere")) {
+        const char *keys[] = {"radius", "u_steps", "v_steps"}; double v[] = {1, 28, 18};
+        if (!numeric_options(sc, name, arg_names, args, ac, keys, v, 3, line) ||
+            !mesh_steps_valid(sc, name, keys[1], v[1], 4, 256, line) ||
+            !mesh_steps_valid(sc, name, keys[2], v[2], 4, 256, line)) return val_nil();
+        if (v[0] < 0.001) { sc_error(sc, line, "sphere: radius must be at least 0.001"); return val_nil(); }
+        return val_mob(anim_sphere(s, (float)v[0], (uint32_t)v[1], (uint32_t)v[2]));
+    }
+    if (str_eq(name, "torus")) {
+        const char *keys[] = {"major_radius", "minor_radius", "u_steps", "v_steps"}; double v[] = {1.2, 0.4, 32, 18};
+        if (!numeric_options(sc, name, arg_names, args, ac, keys, v, 4, line) ||
+            !mesh_steps_valid(sc, name, keys[2], v[2], 4, 256, line) ||
+            !mesh_steps_valid(sc, name, keys[3], v[3], 4, 256, line)) return val_nil();
+        if (v[0] < 0.05 || v[1] < 0.02) { sc_error(sc, line, "torus: major_radius must be at least 0.05 and minor_radius at least 0.02"); return val_nil(); }
+        return val_mob(anim_torus(s, (float)v[0], (float)v[1], (uint32_t)v[2], (uint32_t)v[3]));
+    }
+    if (str_eq(name, "cube")) {
+        const char *keys[] = {"size"}; double v[] = {1.5};
+        if (!numeric_options(sc, name, arg_names, args, ac, keys, v, 1, line)) return val_nil();
+        return val_mob(anim_cube(s, (float)v[0]));
+    }
     if (str_eq(name, "prism"))
         return val_mob(anim_prism(s, ac >= 1 ? as_vec(sc, args[0], ANIM_V3(1.5f, 1.0f, 1.0f)) : ANIM_V3(1.5f, 1.0f, 1.0f)));
-    if (str_eq(name, "cylinder"))
-        return val_mob(anim_cylinder(s, ac >= 1 ? (float)as_num(sc, args[0], 0.6) : 0.6f,
-                                     ac >= 2 ? (float)as_num(sc, args[1], 1.8) : 1.8f,
-                                     ac >= 3 ? (uint32_t)as_num(sc, args[2], 24.0) : 24u));
-    if (str_eq(name, "cone"))
-        return val_mob(anim_cone(s, ac >= 1 ? (float)as_num(sc, args[0], 0.7) : 0.7f,
-                                 ac >= 2 ? (float)as_num(sc, args[1], 1.8) : 1.8f,
-                                 ac >= 3 ? (uint32_t)as_num(sc, args[2], 24.0) : 24u));
+    if (str_eq(name, "cylinder") || str_eq(name, "cone")) {
+        const char *keys[] = {"radius", "height", "slices"};
+        double v[] = {str_eq(name, "cylinder") ? 0.6 : 0.7, 1.8, 24};
+        if (!numeric_options(sc, name, arg_names, args, ac, keys, v, 3, line) ||
+            !mesh_steps_valid(sc, name, keys[2], v[2], 6, 96, line)) return val_nil();
+        return val_mob(str_eq(name, "cylinder") ? anim_cylinder(s, (float)v[0], (float)v[1], (uint32_t)v[2]) :
+                                                   anim_cone(s, (float)v[0], (float)v[1], (uint32_t)v[2]));
+    }
     if (str_eq(name, "polyhedron"))
         return val_mob(anim_polyhedron(s, ac >= 1 ? (AnimPolyhedronKind)(int)as_num(sc, args[0], 4.0) : ANIM_POLY_ICOSAHEDRON,
                                        ac >= 2 ? (float)as_num(sc, args[1], 1.0) : 1.0f));
@@ -3710,19 +4248,55 @@ static Val eval_builtin(AnimScript *sc, const char *name, const Expr *const *raw
         }
         return val_mob(anim_voronoi(s, sites, n, bmin, bmax, cols));
     }
-    if (str_eq(name, "particle_system") && ac >= 1)
+    if (str_eq(name, "particle_system"))
     {
-        Val vo, vv0, vv1, vg, vl, vc0, vc1, vr;
-        uint32_t cnt  = (uint32_t)MU_MAX(as_num(sc, args[0], 32.0), 1.0);
-        AnimVec3 orig = arg_get(arg_names, args, raw_args, ac, 1u, "origin",  &vo,  NULL) ? as_vec(sc, vo, ANIM_ORIGIN) : ANIM_ORIGIN;
-        AnimVec3 vmin = arg_get(arg_names, args, raw_args, ac, 2u, "vel_min", &vv0, NULL) ? as_vec(sc, vv0, ANIM_V3(-1.0f,  1.0f, 0.0f)) : ANIM_V3(-1.0f, 1.0f, 0.0f);
-        AnimVec3 vmax = arg_get(arg_names, args, raw_args, ac, 3u, "vel_max", &vv1, NULL) ? as_vec(sc, vv1, ANIM_V3( 1.0f,  3.0f, 0.0f)) : ANIM_V3( 1.0f, 3.0f, 0.0f);
-        AnimVec3 grav = arg_get(arg_names, args, raw_args, ac, 4u, "gravity", &vg,  NULL) ? as_vec(sc, vg, ANIM_V3( 0.0f, -2.0f, 0.0f)) : ANIM_V3( 0.0f, -2.0f, 0.0f);
-        float    life = arg_get(arg_names, args, raw_args, ac, 5u, "life",    &vl,  NULL) ? (float)as_num(sc, vl, 2.0) : 2.0f;
-        AnimColor c0  = arg_get(arg_names, args, raw_args, ac, 6u, "c_start", &vc0, NULL) ? as_col(vc0, ANIM_GOLD) : ANIM_GOLD;
-        AnimColor c1  = arg_get(arg_names, args, raw_args, ac, 7u, "c_end",   &vc1, NULL) ? as_col(vc1, ANIM_RED)  : ANIM_RED;
-        float    rad  = arg_get(arg_names, args, raw_args, ac, 8u, "r",       &vr,  NULL) ? (float)as_num(sc, vr, 0.05) : 0.05f;
-        return val_mob(anim_particle_system(s, cnt, orig, vmin, vmax, grav, life, c0, c1, rad));
+        static const char *const keys[] = { "count", "origin", "vel_min", "vel_max", "gravity", "life", "c_start", "c_end", "r" };
+        Val av[9]; bool supplied[9] = { false };
+        uint32_t positional = 0;
+        for (uint32_t i = 0; i < ac; ++i) {
+            uint32_t k = 0;
+            if (arg_names[i]) {
+                while (k < 9u && strcmp(arg_names[i], keys[k]) != 0) ++k;
+                if (k == 9u) { sc_error(sc, line, "particle_system: unknown option '%s'", arg_names[i]); return val_nil(); }
+            } else {
+                k = positional++;
+                if (k >= 9u) { sc_error(sc, line, "particle_system: too many positional arguments"); return val_nil(); }
+            }
+            if (supplied[k]) { sc_error(sc, line, "particle_system: argument '%s' supplied more than once", keys[k]); return val_nil(); }
+            av[k] = args[i]; supplied[k] = true;
+        }
+        if (!supplied[0] || (av[0].kind != VAL_NUM && av[0].kind != VAL_TRACKER)) {
+            sc_error(sc, line, "particle_system: count must be an integer from 1 to 256"); return val_nil();
+        }
+        double count = as_num(sc, av[0], 0);
+        if (!isfinite(count) || count < 1 || count > 256 || floor(count) != count) {
+            sc_error(sc, line, "particle_system: count must be an integer from 1 to 256"); return val_nil();
+        }
+        for (uint32_t i = 1; i <= 4; ++i) if (supplied[i] && av[i].kind != VAL_VEC) {
+            sc_error(sc, line, "particle_system: '%s' must be a vector", keys[i]); return val_nil();
+        }
+        for (uint32_t i = 6; i <= 7; ++i) if (supplied[i] && av[i].kind != VAL_COL) {
+            sc_error(sc, line, "particle_system: '%s' must be a color", keys[i]); return val_nil();
+        }
+        float life = supplied[5] ? (float)as_num(sc, av[5], NAN) : 2.0f;
+        float rad = supplied[8] ? (float)as_num(sc, av[8], NAN) : 0.05f;
+        if (!isfinite(life) || life <= 0.05f || !isfinite(rad) || rad <= 0.0f) {
+            sc_error(sc, line, "particle_system: life must exceed 0.05 and r must be positive"); return val_nil();
+        }
+        AnimVec3 orig = supplied[1] ? av[1].u.vec : ANIM_ORIGIN;
+        AnimVec3 vmin = supplied[2] ? av[2].u.vec : ANIM_V3(-1, 1, 0);
+        AnimVec3 vmax = supplied[3] ? av[3].u.vec : ANIM_V3(1, 3, 0);
+        AnimVec3 grav = supplied[4] ? av[4].u.vec : ANIM_V3(0, -2, 0);
+        if (!isfinite(orig.x) || !isfinite(orig.y) || !isfinite(orig.z) ||
+            !isfinite(vmin.x) || !isfinite(vmin.y) || !isfinite(vmin.z) ||
+            !isfinite(vmax.x) || !isfinite(vmax.y) || !isfinite(vmax.z) ||
+            !isfinite(grav.x) || !isfinite(grav.y) || !isfinite(grav.z) ||
+            vmin.x > vmax.x || vmin.y > vmax.y || vmin.z > vmax.z) {
+            sc_error(sc, line, "particle_system: vectors must be finite and vel_min must not exceed vel_max"); return val_nil();
+        }
+        AnimColor c0 = supplied[6] ? av[6].u.col : ANIM_GOLD;
+        AnimColor c1 = supplied[7] ? av[7].u.col : ANIM_RED;
+        return val_mob(anim_particle_system(s, (uint32_t)count, orig, vmin, vmax, grav, life, c0, c1, rad));
     }
     if (str_eq(name, "matrix") && ac >= 1 && args[0].kind == VAL_LIST && args[0].u.list.count > 0u)
     {
@@ -3884,6 +4458,57 @@ static Val eval_builtin(AnimScript *sc, const char *name, const Expr *const *raw
                                                ac >= 5 ? (float)as_num(sc, args[4], 3.0) : 3.0f,
                                                ctx, ANIM_YELLOW, ANIM_BLUE, ANIM_GREEN));
     }
+    /* Explicit semantic identifiers are author-provided, not inferred algebra. */
+    if (str_eq(name, "math_parts")) {
+        const char *parts[ANIM_MAX_PARTS], *ids[ANIM_MAX_PARTS];
+        AnimTexBackend backend = ANIM_TEX_AUTO;
+        Val list, size = val_num(0.65), vb = val_str("auto");
+        uint32_t n;
+        if (!ac || arg_names[0] || args[0].kind != VAL_LIST) {
+            sc_error(sc, line, "math_parts: first argument must be a list of {id, tex} bags"); return val_nil();
+        }
+        list = args[0]; n = list.u.list.count;
+        for (uint32_t i = 1; i < ac; ++i) {
+            if (!arg_names[i]) { sc_error(sc, line, "math_parts: use named size and backend options"); return val_nil(); }
+            if (str_eq(arg_names[i], "size")) size = args[i];
+            else if (str_eq(arg_names[i], "backend")) vb = args[i];
+            else { sc_error(sc, line, "math_parts: unknown option '%s'", arg_names[i]); return val_nil(); }
+        }
+        if ((size.kind != VAL_NUM && size.kind != VAL_TRACKER) || !isfinite(as_num(sc, size, NAN)) || as_num(sc, size, 0) <= 0 || as_num(sc, size, 0) > FLT_MAX) {
+            sc_error(sc, line, "math_parts: size must be finite and positive"); return val_nil();
+        }
+        if (vb.kind != VAL_STR) { sc_error(sc, line, "math_parts: backend must be auto, typst or latex"); return val_nil(); }
+        if (str_eq(vb.u.str, "typst")) backend = ANIM_TEX_TYPST;
+        else if (str_eq(vb.u.str, "latex")) backend = ANIM_TEX_LATEX;
+        else if (!str_eq(vb.u.str, "auto")) { sc_error(sc, line, "math_parts: unknown backend '%s'", vb.u.str); return val_nil(); }
+        if (!n || n > ANIM_MAX_PARTS) { sc_error(sc, line, "math_parts: expected 1..%d fragments", ANIM_MAX_PARTS); return val_nil(); }
+        for (uint32_t i = 0; i < n; ++i) {
+            Val part = list.u.list.items[i], vi, vt; bool got_id = false, got_tex = false;
+            if (part.kind != VAL_BAG) { sc_error(sc, line, "math_parts: fragment %u must be a bag", i+1u); return val_nil(); }
+            for (uint32_t j = 0; j < part.u.bag.count; ++j) {
+                const char *k = part.u.bag.keys[j];
+                if (str_eq(k, "id")) { if (got_id) { sc_error(sc, line, "math_parts: duplicate id field"); return val_nil(); } vi = part.u.bag.vals[j]; got_id = true; }
+                else if (str_eq(k, "tex")) { if (got_tex) { sc_error(sc, line, "math_parts: duplicate tex field"); return val_nil(); } vt = part.u.bag.vals[j]; got_tex = true; }
+                else { sc_error(sc, line, "math_parts: unknown fragment field '%s'", k); return val_nil(); }
+            }
+            if (!got_id || !got_tex || vi.kind != VAL_STR || vt.kind != VAL_STR) {
+                sc_error(sc, line, "math_parts: fragment %u requires string id and tex", i+1u); return val_nil();
+            }
+            ids[i] = vi.u.str; parts[i] = vt.u.str;
+        }
+        anim_clear_error();
+        AnimId id = anim_tex_parts_tagged(s, backend, parts, ids, n, (float)as_num(sc, size, 0.65));
+        if (anim_last_error()[0]) sc_error(sc, line, "%s", anim_last_error());
+        return val_mob(id);
+    }
+    if (str_eq(name, "math_part")) {
+        if (ac != 2u || arg_names[0] || arg_names[1] || args[0].kind != VAL_MOB || args[1].kind != VAL_STR) {
+            sc_error(sc, line, "math_part: expected (equation, id string)"); return val_nil();
+        }
+        AnimId part = anim_find_by_tag(s, args[0].u.mob, args[1].u.str);
+        if (!ANIM_ID_VALID(part)) { sc_error(sc, line, "math_part: no fragment with id '%s'", args[1].u.str); return val_nil(); }
+        return val_mob(part);
+    }
     if (str_eq(name, "tex") && ac >= 1)
     {
         Val vsz, vbk, val;
@@ -4023,7 +4648,8 @@ static Val eval_builtin(AnimScript *sc, const char *name, const Expr *const *raw
             collect_reactive_deps(sc, ra, trks, &tc, ANIM_MAX_DEPS, mobs, &mc, ANIM_MAX_DEPS, 0);
             if (tc > 0u)
             {
-                rb->sc = sc; rb->kind = RB_PHYS_PENDULUM; rb->target = id;
+                rb->sc = sc; rb->scope = capture_component_scope(sc, sc->cur_env);
+            rb->kind = RB_PHYS_PENDULUM; rb->target = id;
                 rb->e0 = (Expr *)rp; rb->e1 = (Expr *)ra; rb->dir = piv; rb->f0 = len; rb->f1 = ang;
                 anim_add_updater(s, id, script_reactive_updater, rb, mobs, mc, trks, tc);
             }
@@ -4078,7 +4704,8 @@ static Val eval_builtin(AnimScript *sc, const char *name, const Expr *const *raw
             if (tc > 0u)
             {
                 ReactBinding *rb = (ReactBinding *)sc_alloc(sc, sizeof *rb);
-                rb->sc = sc; rb->kind = RB_PHYS_WAVE; rb->target = id;
+                rb->sc = sc; rb->scope = capture_component_scope(sc, sc->cur_env);
+                rb->kind = RB_PHYS_WAVE; rb->target = id;
                 rb->e0 = (Expr *)ramp; rb->e1 = (Expr *)rcyc; rb->e2 = (Expr *)rph;
                 rb->dir = pa; rb->f3 = pb.x; rb->c0.r = pb.y; rb->c0.g = pb.z;
                 rb->f0 = amp; rb->f1 = cyc; rb->f2 = phase; rb->u0 = smp;
@@ -4355,23 +4982,31 @@ static Val eval_builtin(AnimScript *sc, const char *name, const Expr *const *raw
         anim_move_to(s, id, p);
         if (ac == 2u && expr_is_reactive(sc, raw_args[1]))
             attach_react(sc, id, RB_MOVE_TO, raw_args[1], NULL, NULL, ANIM_ID_NIL, ANIM_ORIGIN, 0.0f, 0.0f);
+        else if (ac >= 3u && (expr_is_reactive(sc, raw_args[1]) || expr_is_reactive(sc, raw_args[2]) ||
+                 (ac >= 4u && expr_is_reactive(sc, raw_args[3]))))
+            attach_react(sc, id, RB_MOVE_XY, raw_args[1], raw_args[2], ac >= 4u ? raw_args[3] : NULL,
+                         ANIM_ID_NIL, ANIM_ORIGIN, 0.0f, 0.0f);
         return args[0];
     }
     if (str_eq(name, "shift") && ac >= 2)
     {
-        if (sc->in_play) { push_play_spec(sc, anim_anim_shift(as_mob(args[0]), as_vec(sc, args[1], ANIM_ORIGIN))); return args[0]; }
+        if (sc->in_play) { push_play_spec_ex(sc, anim_anim_shift(as_mob(args[0]), as_vec(sc, args[1], ANIM_ORIGIN)), arg_names, args, ac); return args[0]; }
         anim_shift(s, as_mob(args[0]), as_vec(sc, args[1], ANIM_ORIGIN));
         return args[0];
     }
     if (str_eq(name, "scale") && ac >= 2)
     {
-        if (ac >= 3)
+        Val vy, vz;
+        bool has_y = arg_get(arg_names, args, raw_args, ac, 2u, NULL, &vy, NULL);
+        bool has_z = arg_get(arg_names, args, raw_args, ac, 3u, NULL, &vz, NULL);
+        if (has_y)
         {
-            AnimVec3 sv = ANIM_V3((float)as_num(sc, args[1], 1.0), (float)as_num(sc, args[2], 1.0), ac >= 4 ? (float)as_num(sc, args[3], 1.0) : 1.0f);
+            if (sc->in_play) { sc_error(sc, line, "scale: nonuniform scaling is not supported inside play"); return args[0]; }
+            AnimVec3 sv = ANIM_V3((float)as_num(sc, args[1], 1.0), (float)as_num(sc, vy, 1.0), has_z ? (float)as_num(sc, vz, 1.0) : 1.0f);
             anim_scale_vec(s, as_mob(args[0]), sv);
             return args[0];
         }
-        if (sc->in_play) { push_play_spec(sc, anim_anim_scale(as_mob(args[0]), (float)as_num(sc, args[1], 1.0))); return args[0]; }
+        if (sc->in_play) { push_play_spec_ex(sc, anim_anim_scale(as_mob(args[0]), (float)as_num(sc, args[1], 1.0)), arg_names, args, ac); return args[0]; }
         anim_scale(s, as_mob(args[0]), (float)as_num(sc, args[1], 1.0));
         return args[0];
     }
@@ -4381,8 +5016,9 @@ static Val eval_builtin(AnimScript *sc, const char *name, const Expr *const *raw
     if (str_eq(name, "height") && ac >= 2) { anim_scale_to_height(s, as_mob(args[0]), (float)as_num(sc, args[1], 1.0)); return args[0]; }
     if (str_eq(name, "rot") && ac >= 2)
     {
-        AnimVec3 ax = ac >= 3 ? as_vec(sc, args[2], ANIM_OUT) : ANIM_OUT;
-        if (sc->in_play) { push_play_spec(sc, anim_anim_rotate(as_mob(args[0]), (float)as_num(sc, args[1], 0.0), ax)); return args[0]; }
+        Val va;
+        AnimVec3 ax = arg_get(arg_names, args, raw_args, ac, 2u, "axis", &va, NULL) ? as_vec(sc, va, ANIM_OUT) : ANIM_OUT;
+        if (sc->in_play) { push_play_spec_ex(sc, anim_anim_rotate(as_mob(args[0]), (float)as_num(sc, args[1], 0.0), ax), arg_names, args, ac); return args[0]; }
         anim_rotate(s, as_mob(args[0]), (float)as_num(sc, args[1], 0.0), ax);
         return args[0];
     }
@@ -4403,6 +5039,9 @@ static Val eval_builtin(AnimScript *sc, const char *name, const Expr *const *raw
         AnimColor c = as_col(args[1], ANIM_WHITE);
         if (ac >= 3) c.a *= (float)as_num(sc, args[2], 1.0);
         anim_set_fill(s, as_mob(args[0]), c, true);
+        if (expr_is_reactive(sc, raw_args[1]) || (ac >= 3u && expr_is_reactive(sc, raw_args[2])))
+            attach_react(sc, as_mob(args[0]), RB_BIND_FILL, raw_args[1], ac >= 3u ? raw_args[2] : NULL,
+                         NULL, ANIM_ID_NIL, ANIM_ORIGIN, 0, 0);
         return args[0];
     }
     if (str_eq(name, "stroke") && ac >= 2)
@@ -4418,8 +5057,16 @@ static Val eval_builtin(AnimScript *sc, const char *name, const Expr *const *raw
         }
         return args[0];
     }
-    if (str_eq(name, "color") && ac >= 2)    { anim_set_color(s, as_mob(args[0]), as_col(args[1], ANIM_WHITE), true); return args[0]; }
-    if (str_eq(name, "opacity") && ac >= 2)  { anim_set_opacity(s, as_mob(args[0]), (float)as_num(sc, args[1], 1.0), true); return args[0]; }
+    if (str_eq(name, "color") && ac >= 2) {
+        anim_set_color(s, as_mob(args[0]), as_col(args[1], ANIM_WHITE), true);
+        if (expr_is_reactive(sc, raw_args[1])) attach_react(sc, as_mob(args[0]), RB_BIND_COLOR, raw_args[1], NULL, NULL, ANIM_ID_NIL, ANIM_ORIGIN, 0, 0);
+        return args[0];
+    }
+    if (str_eq(name, "opacity") && ac >= 2) {
+        anim_set_opacity(s, as_mob(args[0]), (float)as_num(sc, args[1], 1.0), true);
+        if (expr_is_reactive(sc, raw_args[1])) attach_react(sc, as_mob(args[0]), RB_BIND_OPACITY, raw_args[1], NULL, NULL, ANIM_ID_NIL, ANIM_ORIGIN, 0, 0);
+        return args[0];
+    }
     if (str_eq(name, "glow") && ac >= 2)     { anim_set_glow(s, as_mob(args[0]), (float)as_num(sc, args[1], 0.5), true); return args[0]; }
     if (str_eq(name, "sheen") && ac >= 2)    { anim_set_sheen(s, as_mob(args[0]), (float)as_num(sc, args[1], 0.4), ac >= 3 ? (float)as_num(sc, args[2], 0.5) : 0.5f, true); return args[0]; }
     if (str_eq(name, "sheen_color") && ac >= 4)
@@ -4585,10 +5232,10 @@ static Val eval_builtin(AnimScript *sc, const char *name, const Expr *const *raw
     /* ---- Timeline Animations (when inside `play` / `lagged` / `sequence` / `at`) ---- */
     if (sc->in_play)
     {
-        if (str_eq(name, "create"))   { for (uint32_t i = 0; i < ac; ++i) if (!arg_names[i]) push_play_spec_ex(sc, anim_anim_create(as_mob(args[i])), arg_names, args, ac); return val_nil(); }
-        if (str_eq(name, "uncreate")) { for (uint32_t i = 0; i < ac; ++i) if (!arg_names[i]) push_play_spec_ex(sc, anim_anim_uncreate(as_mob(args[i])), arg_names, args, ac); return val_nil(); }
-        if (str_eq(name, "write"))    { for (uint32_t i = 0; i < ac; ++i) if (!arg_names[i]) push_play_spec_ex(sc, anim_anim_write(as_mob(args[i])), arg_names, args, ac); return val_nil(); }
-        if (str_eq(name, "unwrite"))  { for (uint32_t i = 0; i < ac; ++i) if (!arg_names[i]) push_play_spec_ex(sc, anim_anim_unwrite(as_mob(args[i])), arg_names, args, ac); return val_nil(); }
+        if (str_eq(name, "create")) return play_targets(sc, name, anim_anim_create, arg_names, args, ac, line);
+        if (str_eq(name, "uncreate")) return play_targets(sc, name, anim_anim_uncreate, arg_names, args, ac, line);
+        if (str_eq(name, "write")) return play_targets(sc, name, anim_anim_write, arg_names, args, ac, line);
+        if (str_eq(name, "unwrite")) return play_targets(sc, name, anim_anim_unwrite, arg_names, args, ac, line);
         if (str_eq(name, "type_with_cursor") && ac >= 1) { push_play_spec_ex(sc, anim_anim_type_with_cursor(as_mob(args[0]), (ac >= 2 && !arg_names[1]) ? as_col(args[1], ANIM_WHITE) : ANIM_WHITE), arg_names, args, ac); return val_nil(); }
         if (str_eq(name, "show_subsets") && ac >= 1)     { push_play_spec_ex(sc, anim_anim_show_increasing_subsets(as_mob(args[0])), arg_names, args, ac); return val_nil(); }
         if (str_eq(name, "show_one_by_one") && ac >= 1)  { push_play_spec_ex(sc, anim_anim_show_submobjects_one_by_one(as_mob(args[0])), arg_names, args, ac); return val_nil(); }
@@ -4598,11 +5245,11 @@ static Val eval_builtin(AnimScript *sc, const char *name, const Expr *const *raw
             { push_play_spec_ex(sc, anim_anim_remove_text_letter_by_letter(as_mob(args[0])), arg_names, args, ac); return val_nil(); }
         if (str_eq(name, "transform_matching_shapes") && ac >= 2)
             { push_play_spec_ex(sc, anim_anim_transform_matching_shapes(as_mob(args[0]), as_mob(args[1])), arg_names, args, ac); return val_nil(); }
-        if (str_eq(name, "draw_border_then_fill")) { for (uint32_t i = 0; i < ac; ++i) if (!arg_names[i]) push_play_spec_ex(sc, anim_anim_draw_border_then_fill(as_mob(args[i])), arg_names, args, ac); return val_nil(); }
-        if (str_eq(name, "draw_stroke")) { for (uint32_t i = 0; i < ac; ++i) if (!arg_names[i]) push_play_spec_ex(sc, anim_anim_draw_stroke(as_mob(args[i])), arg_names, args, ac); return val_nil(); }
-        if (str_eq(name, "draw_fill")) { for (uint32_t i = 0; i < ac; ++i) if (!arg_names[i]) push_play_spec_ex(sc, anim_anim_draw_fill(as_mob(args[i])), arg_names, args, ac); return val_nil(); }
-        if (str_eq(name, "draw_stroke_and_fill")) { for (uint32_t i = 0; i < ac; ++i) if (!arg_names[i]) push_play_spec_ex(sc, anim_anim_draw_stroke_and_fill(as_mob(args[i])), arg_names, args, ac); return val_nil(); }
-        if (str_eq(name, "fill_fade")) { for (uint32_t i = 0; i < ac; ++i) if (!arg_names[i]) push_play_spec_ex(sc, anim_anim_fill_fade(as_mob(args[i])), arg_names, args, ac); return val_nil(); }
+        if (str_eq(name, "draw_border_then_fill")) return play_targets(sc, name, anim_anim_draw_border_then_fill, arg_names, args, ac, line);
+        if (str_eq(name, "draw_stroke")) return play_targets(sc, name, anim_anim_draw_stroke, arg_names, args, ac, line);
+        if (str_eq(name, "draw_fill")) return play_targets(sc, name, anim_anim_draw_fill, arg_names, args, ac, line);
+        if (str_eq(name, "draw_stroke_and_fill")) return play_targets(sc, name, anim_anim_draw_stroke_and_fill, arg_names, args, ac, line);
+        if (str_eq(name, "fill_fade")) return play_targets(sc, name, anim_anim_fill_fade, arg_names, args, ac, line);
         if ((str_eq(name, "apply_effect") || str_eq(name, "apply_reveal")) && ac >= 2)
         {
             AnimReveal layers[ANIM_MAX_REVEAL_LAYERS];
@@ -4656,8 +5303,8 @@ static Val eval_builtin(AnimScript *sc, const char *name, const Expr *const *raw
                 for (uint32_t i = 0u; i < ac; ++i) if (!arg_names[i]) push_play_spec_ex(sc, anim_anim_fade_out(as_mob(args[i]), ANIM_ORIGIN, 1.0f), arg_names, args, ac);
             return val_nil();
         }
-        if (str_eq(name, "grow"))       { for (uint32_t i = 0; i < ac; ++i) if (!arg_names[i]) push_play_spec_ex(sc, anim_anim_grow_from_center(as_mob(args[i])), arg_names, args, ac); return val_nil(); }
-        if (str_eq(name, "grow_arrow")) { for (uint32_t i = 0; i < ac; ++i) if (!arg_names[i]) push_play_spec_ex(sc, anim_anim_grow_arrow(as_mob(args[i])), arg_names, args, ac); return val_nil(); }
+        if (str_eq(name, "grow")) return play_targets(sc, name, anim_anim_grow_from_center, arg_names, args, ac, line);
+        if (str_eq(name, "grow_arrow")) return play_targets(sc, name, anim_anim_grow_arrow, arg_names, args, ac, line);
         if (str_eq(name, "grow_from_edge") && ac >= 2) { push_play_spec_ex(sc, anim_anim_grow_from_edge(as_mob(args[0]), as_vec(sc, args[1], ANIM_LEFT)), arg_names, args, ac); return val_nil(); }
         if (str_eq(name, "spin_in") && ac >= 1)    { push_play_spec_ex(sc, anim_anim_spin_in_from_nothing(as_mob(args[0]), (ac >= 2 && !arg_names[1]) ? (float)as_num(sc, args[1], ANIM_TAU) : ANIM_TAU), arg_names, args, ac); return val_nil(); }
         if (str_eq(name, "shrink") && ac >= 1)     { push_play_spec_ex(sc, anim_anim_shrink_to_center(as_mob(args[0])), arg_names, args, ac); return val_nil(); }
@@ -4667,6 +5314,18 @@ static Val eval_builtin(AnimScript *sc, const char *name, const Expr *const *raw
         if (str_eq(name, "wiggle") && ac >= 1)     { push_play_spec_ex(sc, anim_anim_wiggle(as_mob(args[0]), (ac >= 2 && !arg_names[1]) ? (float)as_num(sc, args[1], 1.12) : 1.12f, (ac >= 3 && !arg_names[2]) ? (float)as_num(sc, args[2], 0.08) : 0.08f), arg_names, args, ac); return val_nil(); }
         if (str_eq(name, "transform") && ac >= 2)  { push_play_spec_ex(sc, anim_anim_transform(as_mob(args[0]), as_mob(args[1])), arg_names, args, ac); return val_nil(); }
         if (str_eq(name, "replace") && ac >= 2)    { push_play_spec_ex(sc, anim_anim_replacement_transform(as_mob(args[0]), as_mob(args[1])), arg_names, args, ac); return val_nil(); }
+        if (str_eq(name, "match_math")) {
+            if (ac < 2u || arg_names[0] || arg_names[1] || args[0].kind != VAL_MOB || args[1].kind != VAL_MOB ||
+                !anim_vmob_alive(s, args[0].u.mob) || !anim_vmob_alive(s, args[1].u.mob) || args[0].u.mob.index == args[1].u.mob.index) {
+                sc_error(sc, line, "match_math: expected two distinct equation mobjects"); return val_nil();
+            }
+            for (uint32_t i = 2; i < ac; ++i)
+                if (!arg_names[i] || (strcmp(arg_names[i], "rate") && strcmp(arg_names[i], "lag"))) {
+                    sc_error(sc, line, "match_math: only rate and lag options are supported"); return val_nil();
+                }
+            push_play_spec_ex(sc, anim_anim_transform_matching_tex(args[0].u.mob, args[1].u.mob), arg_names, args, ac);
+            return val_nil();
+        }
         if (str_eq(name, "transform_matching_tex") && ac >= 2) { push_play_spec_ex(sc, anim_anim_transform_matching_tex(as_mob(args[0]), as_mob(args[1])), arg_names, args, ac); return val_nil(); }
         if (str_eq(name, "move_arc") && ac >= 2)   { push_play_spec_ex(sc, anim_anim_move_arc(as_mob(args[0]), as_vec(sc, args[1], ANIM_ORIGIN), (ac >= 3 && !arg_names[2]) ? (float)as_num(sc, args[2], 1.0) : 1.0f), arg_names, args, ac); return val_nil(); }
         if (str_eq(name, "follow_path") && ac >= 2){ push_play_spec_ex(sc, anim_anim_follow_path(as_mob(args[0]), as_mob(args[1]), (ac >= 3 && !arg_names[2]) ? as_bool(sc, args[2]) : false), arg_names, args, ac); return val_nil(); }
@@ -4835,8 +5494,18 @@ static Val eval_expr(AnimScript *sc, const Expr *e)
             VarSlot *vs = env_find(sc->cur_env, e->u.ident.name);
             if (vs)
             {
-                if (vs->is_reactive && vs->react_expr)
-                    return eval_expr(sc, vs->react_expr);
+                if (vs->is_reactive && vs->react_expr) {
+                    Val result;
+                    Expr *expr = vs->react_expr;
+                    if (sc->reactive_eval_depth >= 24u) {
+                        sc_error(sc, e->line, "reactive variable recursion or dependency chain exceeds 24 evaluations");
+                        return val_nil();
+                    }
+                    sc->reactive_eval_depth++;
+                    result = eval_expr(sc, expr);
+                    sc->reactive_eval_depth--;
+                    return result;
+                }
                 return vs->val;
             }
             sc_error(sc, e->line, "undefined identifier '%s'", e->u.ident.name);
@@ -4854,24 +5523,29 @@ static Val eval_expr(AnimScript *sc, const Expr *e)
         }
         case EX_VEC:
         {
-            Val      v       = { .kind = VAL_LIST };
-            uint32_t n       = e->u.list.count;
-            bool     all_num = (n == 2u || n == 3u);
-            v.u.list.items = (Val *)sc_alloc(sc, MU_MAX(n, 1u) * sizeof(Val));
+            Val      v = { .kind = VAL_LIST };
+            uint32_t n = e->u.list.count;
+            Val small[3];
+            bool all_num = (n == 2u || n == 3u);
+            /* Numeric vector tuples are common in per-frame bindings. Evaluate
+             * them without retaining a heap allocation for every frame. */
+            if (all_num) {
+                for (uint32_t i = 0u; i < n; ++i) {
+                    small[i] = eval_expr(sc, e->u.list.items[i]);
+                    if (small[i].kind != VAL_NUM && small[i].kind != VAL_TRACKER) all_num = false;
+                }
+                if (all_num)
+                    return val_vec(ANIM_V3((float)as_num(sc, small[0], 0.0),
+                                           (float)as_num(sc, small[1], 0.0),
+                                           n == 3u ? (float)as_num(sc, small[2], 0.0) : 0.0f));
+                v.u.list.items = (Val *)sc_alloc(sc, n * sizeof(Val));
+                memcpy(v.u.list.items, small, n * sizeof(Val));
+            } else {
+                v.u.list.items = (Val *)sc_alloc(sc, MU_MAX(n, 1u) * sizeof(Val));
+                for (uint32_t i = 0u; i < n; ++i)
+                    v.u.list.items[i] = eval_expr(sc, e->u.list.items[i]);
+            }
             v.u.list.count = n;
-            for (uint32_t i = 0u; i < n; ++i)
-            {
-                v.u.list.items[i] = eval_expr(sc, e->u.list.items[i]);
-                if (v.u.list.items[i].kind != VAL_NUM && v.u.list.items[i].kind != VAL_TRACKER)
-                    all_num = false;
-            }
-            if (all_num)
-            {
-                float x = (float)as_num(sc, v.u.list.items[0], 0.0);
-                float y = (float)as_num(sc, v.u.list.items[1], 0.0);
-                float z = (n == 3u) ? (float)as_num(sc, v.u.list.items[2], 0.0) : 0.0f;
-                return val_vec(ANIM_V3(x, y, z));
-            }
             return v;
         }
         case EX_RANGE:
@@ -5011,6 +5685,8 @@ static Val eval_expr(AnimScript *sc, const Expr *e)
         {
             Val         obj = eval_expr(sc, e->u.field.obj);
             const char *f   = e->u.field.field;
+            if (obj.kind == VAL_MOB && (str_eq(f, "pos") || str_eq(f, "center")))
+                return val_vec(anim_center(sc->scene, obj.u.mob));
             if (obj.kind == VAL_VEC)
             {
                 if (str_eq(f, "x")) return val_num((double)obj.u.vec.x);
@@ -5042,7 +5718,7 @@ static Val eval_expr(AnimScript *sc, const Expr *e)
                 const char *fn_name = e->u.call.callee->u.ident.name;
                 VarSlot    *vs      = env_find(sc->cur_env, fn_name);
                 if (vs && vs->val.kind == VAL_FN)
-                    return invoke_script_fn(sc, vs->val.u.fn, args, ac, e->line);
+                    return invoke_checked(sc, vs->val.u.fn, args, arg_names, ac, e->line);
                 if (vs && vs->val.kind == VAL_MOB && ac >= 2u)
                     return val_vec(anim_axes_c2p(sc->scene, vs->val.u.mob, (float)as_num(sc, args[0], 0.0), (float)as_num(sc, args[1], 0.0)));
                 return eval_builtin(sc, fn_name, raw_args, arg_names, args, ac, e->line);
@@ -5051,7 +5727,7 @@ static Val eval_expr(AnimScript *sc, const Expr *e)
             {
                 Val cv = eval_expr(sc, e->u.call.callee);
                 if (cv.kind == VAL_FN)
-                    return invoke_script_fn(sc, cv.u.fn, args, ac, e->line);
+                    return invoke_checked(sc, cv.u.fn, args, arg_names, ac, e->line);
                 if (cv.kind == VAL_MOB && ac >= 2u)
                     return val_vec(anim_axes_c2p(sc->scene, cv.u.mob, (float)as_num(sc, args[0], 0.0), (float)as_num(sc, args[1], 0.0)));
             }
@@ -5076,7 +5752,7 @@ static Val eval_expr(AnimScript *sc, const Expr *e)
             }
             vs = env_find(sc->cur_env, e->u.pipe.fn_name);
             if (vs && vs->val.kind == VAL_FN)
-                return invoke_script_fn(sc, vs->val.u.fn, args, ac, e->line);
+                return invoke_checked(sc, vs->val.u.fn, args, names_buf, ac, e->line);
             return eval_builtin(sc, e->u.pipe.fn_name, raw_args, names_buf, args, ac, e->line);
         }
     }
@@ -5159,6 +5835,77 @@ static void exec_scene_bag(AnimScript *sc, const BagField *fields, uint32_t coun
     }
 }
 
+typedef struct EvaluatedKeyframe {
+    double time;
+    AnimRateKind rate;
+    bool has_pos, has_color, has_opacity;
+    AnimVec3 pos;
+    AnimColor color;
+    float opacity;
+} EvaluatedKeyframe;
+
+/* Validate all keys before modifying the scene or timeline. */
+static void exec_keyframes(AnimScript *sc, const Stmt *st)
+{
+    uint32_t n = st->u.keys.count;
+    Val target = eval_expr(sc, st->u.keys.target);
+    AnimRateKind rate = st->u.keys.rate ? checked_rate(sc, eval_expr(sc, st->u.keys.rate), st->u.keys.rate->line) : ANIM_RATE_SMOOTH;
+    EvaluatedKeyframe *keys;
+    if (sc->in_play || sc->component_depth) {
+        sc_error(sc, st->line, "keyframes must be at timeline scope"); return;
+    }
+    if (target.kind != VAL_MOB || !ANIM_ID_VALID(target.u.mob)) {
+        sc_error(sc, st->line, "keyframes: target must be a mobject"); return;
+    }
+    if (n < 2u) { sc_error(sc, st->line, "keyframes: expected at least two frames"); return; }
+    keys = (EvaluatedKeyframe *)sc_alloc(sc, (size_t)n * sizeof *keys);
+    for (uint32_t i = 0u; i < n && !sc->has_error; ++i) {
+        const Keyframe *kf = &st->u.keys.frames[i];
+        Val tm = eval_expr(sc, kf->time);
+        if (tm.kind != VAL_NUM || !isfinite(tm.u.num) || tm.u.num < 0.0 || tm.u.num > FLT_MAX ||
+            (i == 0u && tm.u.num != 0.0) || (i > 0u && tm.u.num - keys[i-1u].time < 0.0001)) {
+            sc_error(sc, st->line, "keyframes: times must start at 0 and increase by at least 0.0001s"); return;
+        }
+        keys[i].time = tm.u.num;
+        if (i == 0u && kf->rate) { sc_error(sc, kf->rate->line, "keyframes: first key has no incoming interval to ease"); return; }
+        keys[i].rate = kf->rate ? checked_rate(sc, eval_expr(sc, kf->rate), kf->rate->line) : rate;
+        if (sc->has_error) return;
+        for (uint32_t j = 0u; j < kf->values->u.bag.count && !sc->has_error; ++j) {
+            const BagField *f = &kf->values->u.bag.fields[j];
+            Val v = eval_expr(sc, f->val);
+            if (str_eq(f->key, "pos")) {
+                if (keys[i].has_pos || !is_vector_like(v)) {
+                    sc_error(sc, f->val->line, "keyframes: pos must be a vector and appear once"); return;
+                }
+                keys[i].has_pos = true; keys[i].pos = as_vec(sc, v, ANIM_ORIGIN);
+            } else if (str_eq(f->key, "color")) {
+                if (keys[i].has_color || v.kind != VAL_COL) {
+                    sc_error(sc, f->val->line, "keyframes: color must be a color and appear once"); return;
+                }
+                keys[i].has_color = true; keys[i].color = v.u.col;
+            } else if (str_eq(f->key, "opacity")) {
+                if (keys[i].has_opacity || (v.kind != VAL_NUM && v.kind != VAL_TRACKER)) {
+                    sc_error(sc, f->val->line, "keyframes: opacity must be numeric and appear once"); return;
+                }
+                keys[i].has_opacity = true; keys[i].opacity = (float)as_num(sc, v, 1.0);
+            } else {
+                sc_error(sc, f->val->line, "keyframes: unsupported property '%s' (use pos, color, opacity)", f->key); return;
+            }
+        }
+    }
+    if (sc->has_error) return;
+    if (keys[0].has_pos) anim_move_to(sc->scene, target.u.mob, keys[0].pos);
+    if (keys[0].has_color) anim_set_color(sc->scene, target.u.mob, keys[0].color, true);
+    if (keys[0].has_opacity) anim_set_opacity(sc->scene, target.u.mob, keys[0].opacity, true);
+    for (uint32_t i = 1u; i < n; ++i) {
+        AnimSpec specs[3]; uint32_t count = 0u;
+        if (keys[i].has_pos) specs[count++] = anim_anim_move_to(target.u.mob, keys[i].pos);
+        if (keys[i].has_color) specs[count++] = anim_anim_set_color(target.u.mob, keys[i].color);
+        if (keys[i].has_opacity) specs[count++] = anim_anim_set_opacity(target.u.mob, keys[i].opacity);
+        anim_play(sc->tl, sc->scene, specs, count, (float)(keys[i].time - keys[i-1u].time), keys[i].rate);
+    }
+}
+
 static void exec_stmt(AnimScript *sc, const Stmt *st)
 {
     if (!st || sc->has_error || sc->returning || sc->breaking || sc->continuing)
@@ -5172,13 +5919,15 @@ static void exec_stmt(AnimScript *sc, const Stmt *st)
         case ST_ASSIGN:
         {
             Val v = eval_expr(sc, st->u.assign.rhs);
-            VarSlot *existing = env_find(sc->cur_env, st->u.assign.name);
+            VarSlot *existing = sc->component_depth ? env_find_local(sc->cur_env, st->u.assign.name)
+                                                     : env_find(sc->cur_env, st->u.assign.name);
             if (existing && existing->val.kind == VAL_TRACKER && (v.kind == VAL_NUM || v.kind == VAL_BOOL))
             {
                 anim_tracker_set(sc->scene, existing->val.u.tracker, (float)as_num(sc, v, 0.0));
                 break;
             }
-            env_set(sc, sc->cur_env, st->u.assign.name, v, false, NULL);
+            if (sc->component_depth) env_set_local(sc, sc->cur_env, st->u.assign.name, v);
+            else env_set(sc, sc->cur_env, st->u.assign.name, v, false, NULL);
             break;
         }
         case ST_COMPOUND_ASSIGN:
@@ -5229,15 +5978,22 @@ static void exec_stmt(AnimScript *sc, const Stmt *st)
             const Expr *rhs = st->u.assign.rhs;
             bool is_const_num = (rhs->kind == EX_NUM) ||
                                 (rhs->kind == EX_UNARY && rhs->u.unary.rhs && rhs->u.unary.rhs->kind == EX_NUM);
-            Val v = eval_expr(sc, rhs);
+            Val v;
+            if (!is_const_num && expr_refs_name(sc, rhs, st->u.assign.name, 0)) {
+                sc_error(sc, st->line, "reactive variable dependency cycle involving '%s'", st->u.assign.name);
+                break;
+            }
+            v = eval_expr(sc, rhs);
             if (is_const_num)
             {
                 AnimTrackerId tid = anim_tracker_create(sc->scene, (float)as_num(sc, v, 0.0));
-                env_set(sc, sc->cur_env, st->u.assign.name, val_trk(tid), false, NULL);
+                if (sc->component_depth) env_set_reactive_local(sc, sc->cur_env, st->u.assign.name, val_trk(tid), false, NULL);
+                else env_set(sc, sc->cur_env, st->u.assign.name, val_trk(tid), false, NULL);
             }
             else
             {
-                env_set(sc, sc->cur_env, st->u.assign.name, v, true, (Expr *)rhs);
+                if (sc->component_depth) env_set_reactive_local(sc, sc->cur_env, st->u.assign.name, v, true, (Expr *)rhs);
+                else env_set(sc, sc->cur_env, st->u.assign.name, v, true, (Expr *)rhs);
             }
             break;
         }
@@ -5326,12 +6082,16 @@ static void exec_stmt(AnimScript *sc, const Stmt *st)
             break;
         case ST_FN:
         {
+            if (sc->component_depth) { sc_error(sc, st->line, "nested function/component definitions are not supported inside components"); break; }
             ScriptFn *fn = (ScriptFn *)sc_alloc(sc, sizeof *fn);
             Val       v  = { .kind = VAL_FN };
             fn->is_lambda   = false;
+            fn->is_component = st->u.fn.component;
             fn->param_count = st->u.fn.param_count;
-            for (uint32_t i = 0u; i < fn->param_count; ++i)
+            for (uint32_t i = 0u; i < fn->param_count; ++i) {
                 fn->params[i] = st->u.fn.params[i];
+                fn->defaults[i] = st->u.fn.defaults ? st->u.fn.defaults[i] : NULL;
+            }
             fn->fn_body = st->u.fn.body;
             v.u.fn = fn;
             env_set(sc, sc->cur_env, st->u.fn.name, v, false, NULL);
@@ -5342,8 +6102,58 @@ static void exec_stmt(AnimScript *sc, const Stmt *st)
             sc->returning = true;
             break;
         case ST_WAIT:
+            if (sc->component_depth) { sc_error(sc, st->line, "wait is not allowed inside components"); break; }
             anim_wait(sc->tl, sc->scene, (float)MU_MAX(as_num(sc, eval_expr(sc, st->u.wait.dur), 0.5), 0.01));
             break;
+        case ST_MARKER:
+        {
+            double t;
+            Val v;
+            if (sc->in_play || sc->component_depth) { sc_error(sc, st->line, "cue must be at timeline scope"); break; }
+            if (env_find(sc->cur_env, st->u.marker.name)) { sc_error(sc, st->line, "cue '%s' already defined", st->u.marker.name); break; }
+            v = st->u.marker.time ? eval_expr(sc, st->u.marker.time) : val_num(anim_timeline_duration(sc->tl));
+            if (v.kind != VAL_NUM || !isfinite(v.u.num) || v.u.num < 0.0) { sc_error(sc, st->line, "cue time must be nonnegative and finite"); break; }
+            t = v.u.num;
+            env_set_local(sc, sc->cur_env, st->u.marker.name, val_num(t));
+            break;
+        }
+        case ST_KEYFRAMES:
+            exec_keyframes(sc, st);
+            break;
+        case ST_PROPERTY_BIND:
+        {
+            Expr *lhs = st->u.binding.lhs;
+            Val obj, value;
+            const char *prop;
+            ReactBindKind kind;
+            if (sc->in_play) { sc_error(sc, st->line, "property binding must be outside play"); break; }
+            if (!lhs || lhs->kind != EX_FIELD) { sc_error(sc, st->line, "binding target must be an object property"); break; }
+            obj = eval_expr(sc, lhs->u.field.obj);
+            prop = lhs->u.field.field;
+            if (obj.kind != VAL_MOB || !ANIM_ID_VALID(obj.u.mob)) { sc_error(sc, st->line, "binding target must be a mobject"); break; }
+            value = eval_expr(sc, st->u.binding.rhs);
+            if (str_eq(prop, "pos")) {
+                kind = RB_MOVE_TO;
+                if (!is_vector_like(value)) { sc_error(sc, st->line, "pos binding requires a vector"); break; }
+            } else if (str_eq(prop, "color") || str_eq(prop, "fill")) {
+                kind = str_eq(prop, "fill") ? RB_BIND_FILL : RB_BIND_COLOR;
+                if (value.kind != VAL_COL) { sc_error(sc, st->line, "color binding requires a color"); break; }
+            } else if (str_eq(prop, "opacity")) {
+                kind = RB_BIND_OPACITY;
+                if (value.kind != VAL_NUM && value.kind != VAL_TRACKER) { sc_error(sc, st->line, "opacity binding requires a number"); break; }
+            } else { sc_error(sc, st->line, "unsupported reactive property '%s'", prop); break; }
+            /* Scan first; a malformed new expression must not tear down the old binding. */
+            (void)expr_is_reactive(sc, st->u.binding.rhs);
+            if (sc->has_error) break;
+            clear_property_bindings(sc, obj.u.mob, kind);
+            attach_react(sc, obj.u.mob, kind, st->u.binding.rhs, NULL, NULL, ANIM_ID_NIL, ANIM_ORIGIN, 0, 0);
+            if (sc->has_error) break;
+            if (kind == RB_MOVE_TO) anim_move_to(sc->scene, obj.u.mob, as_vec(sc, value, ANIM_ORIGIN));
+            else if (kind == RB_BIND_COLOR) anim_set_color(sc->scene, obj.u.mob, value.u.col, true);
+            else if (kind == RB_BIND_FILL) anim_set_fill(sc->scene, obj.u.mob, value.u.col, true);
+            else anim_set_opacity(sc->scene, obj.u.mob, (float)as_num(sc, value, 1.0), true);
+            break;
+        }
         case ST_ARROW_CUE:
         {
             if (!sc->in_play) { sc_error(sc, st->line, "'->' cue only valid inside play/lagged/sequence/at block"); break; }
@@ -5409,12 +6219,15 @@ static void exec_stmt(AnimScript *sc, const Stmt *st)
         }
         case ST_PLAY:
         {
+            if (sc->component_depth) { sc_error(sc, st->line, "timeline blocks are not allowed inside components"); break; }
+            if (sc->in_play) { sc_error(sc, st->line, "nested timeline blocks are not supported"); break; }
             float dur  = st->u.play.dur ? (float)MU_MAX(as_num(sc, eval_expr(sc, st->u.play.dur), 1.0), 0.01) : 1.0f;
-            AnimRateKind rate = st->u.play.rate ? as_rate(eval_expr(sc, st->u.play.rate), ANIM_RATE_SMOOTH) : ANIM_RATE_SMOOTH;
+            AnimRateKind rate = st->u.play.rate ? checked_rate(sc, eval_expr(sc, st->u.play.rate), st->u.play.rate->line) : ANIM_RATE_SMOOTH;
             bool prev_in = sc->in_play;
             uint32_t prev_n = sc->play_count;
             sc->in_play    = true;
             sc->play_count = 0u;
+            sc->play_line  = st->line;
             exec_stmt(sc, st->u.play.body);
             if (!sc->has_error && sc->play_count > 0u)
             {
@@ -5561,6 +6374,9 @@ bool anim_script_exec_string(AnimScript *sc, AnimScene *scene, AnimTimeline *tl,
     sc->continuing = false;
     sc->in_play   = false;
     sc->play_count = 0u;
+    sc->component_depth = 0u;
+    sc->reactive_eval_depth = 0u;
+    sc->function_call_depth = 0u;
     sc->cur_env   = sc->global;
     sc->rng_state = 0x9e3779b97f4a7c15ULL;
 
@@ -5571,8 +6387,10 @@ bool anim_script_exec_string(AnimScript *sc, AnimScene *scene, AnimTimeline *tl,
         out_opts->has_render_overrides = false;
     }
 
-    if (!tokenize(sc, source))
+    if (!tokenize(sc, source)) {
+        sc->opts = NULL;
         return false;
+    }
 
     skip_sep(sc);
     while (peek(sc).kind != TOK_EOF && !sc->has_error)
@@ -5582,6 +6400,7 @@ bool anim_script_exec_string(AnimScript *sc, AnimScene *scene, AnimTimeline *tl,
             exec_stmt(sc, st);
         skip_sep(sc);
     }
+    sc->opts = NULL;
     return !sc->has_error;
 }
 

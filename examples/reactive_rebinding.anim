@@ -1,0 +1,16 @@
+scene { bg: #080F20, fps: 30 }
+x := 0
+leader = circle(0.3).fill(BLUE)
+follower = dot(r: 0.12).fill(GOLD)
+leader.pos := (x - 2, 0)
+follower.pos := {anchor: leader.center}.anchor + UP * 0.7
+show(leader, follower)
+play(1.5s, rate: linear) { x -> 4 }
+// Hand position back to the timeline, then give each interval its own easing.
+unbind(leader, "pos")
+keyframes(leader, rate: linear) {
+    at(0s) { pos: (2, 0) }
+    at(1s, rate: smooth) { pos: (0, 1) }
+    at(2s, rate: linear) { pos: (-2, 0) }
+}
+~0.5
