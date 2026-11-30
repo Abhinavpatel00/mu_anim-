@@ -8,9 +8,9 @@
  *   Act 4: Divergence-free 2D Curl Noise (potential contours, vector field & tracers)
  *
  * Usage:
- *   ./noise_viz_demo                              Interactive preview
- *   ./noise_viz_demo --shot noise.png --time 13   Headless PNG shot
- *   ./noise_viz_demo --video noise.mp4            Headless MP4 export
+ *   ./build/bin/noise_viz_demo                              Interactive preview
+ *   ./build/bin/noise_viz_demo --shot noise.png --time 13   Headless PNG shot
+ *   ./build/bin/noise_viz_demo --video noise.mp4            Headless MP4 export
  */
 #include "../third_party/mugfx/desktop/external/mu_lib/mu/mu_macros.h"
 #include "../third_party/mugfx/desktop/external/mu_lib/mu/mu_noise_math.h"

@@ -105,7 +105,7 @@ def normalize(raw, ref):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("script")
-    ap.add_argument("--cli", default="./anim_dsl")
+    ap.add_argument("--cli", default="./build/bin/anim_dsl")
     ap.add_argument("--rows", type=int, default=5)
     ap.add_argument("--cols", type=int, default=3)
     ap.add_argument("--row-duration", type=float, default=2.2)

@@ -59,17 +59,17 @@
 
 ```bash
 # Static frame (1280x720 default)
-./anim_dsl examples/fourier_epicycles.anim --shot frame.png --time 2.0
+./build/bin/anim_dsl examples/fourier_epicycles.anim --shot frame.png --time 2.0
 
 # Static frame (custom resolution)
-./anim_dsl examples/epitrochoids.anim --shot frame.png --time 2.0 --width 640 --height 360
+./build/bin/anim_dsl examples/epitrochoids.anim --shot frame.png --time 2.0 --width 640 --height 360
 
 # Video export (headless with Lavapipe)
 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
-  ./anim_dsl examples/fourier_epicycles.anim --video out.mp4 --fps 30 --width 640 --height 360 --blur 1
+  ./build/bin/anim_dsl examples/fourier_epicycles.anim --video out.mp4 --fps 30 --width 640 --height 360 --blur 1
 
 # Interactive preview
-./anim_dsl examples/riemann_zeta.anim
+./build/bin/anim_dsl examples/riemann_zeta.anim
 ```
 
 ## Building

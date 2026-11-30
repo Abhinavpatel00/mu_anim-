@@ -4,7 +4,7 @@
 
 > **Version:** 1.0  
 > **Engine:** mu_anim (C11 + Vulkan + Slang)  
-> **CLI:** `./anim_dsl script.anim [options]`
+> **CLI:** `./build/bin/anim_dsl script.anim [options]`
 
 ---
 
@@ -678,14 +678,14 @@ step(x) = 0.5 + 0.5 * sin(100*x)  // approximation
 
 ```bash
 # Interactive preview
-./anim_dsl script.anim
+./build/bin/anim_dsl script.anim
 
 # Single frame PNG
-./anim_dsl script.anim --shot out.png --time 2.5
+./build/bin/anim_dsl script.anim --shot out.png --time 2.5
 
 # Video export (requires Lavapipe for headless)
 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
-./anim_dsl script.anim --video out.mp4 --fps 60 --width 1280 --height 720 --blur 2
+./build/bin/anim_dsl script.anim --video out.mp4 --fps 60 --width 1280 --height 720 --blur 2
 
 # Options
 --shot <path>       # PNG output

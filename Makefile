@@ -1,7 +1,9 @@
 CC      ?= cc
+CXX     ?= c++
 AR      ?= ar
 PREFIX  ?= /usr/local
 CFLAGS  ?= -O2 -g
+CXXFLAGS ?= -O2 -g
 WARN    := -std=c11 -Wall -Wextra -Werror -fno-strict-aliasing -D_DEFAULT_SOURCE
 MU_NEW  := third_party/mugfx/desktop
 HB_CFLAGS := $(shell pkg-config --cflags harfbuzz 2>/dev/null || echo -I/usr/include/harfbuzz)
@@ -9,6 +11,8 @@ HB_LIBS   := $(shell pkg-config --libs harfbuzz 2>/dev/null || echo -lharfbuzz)
 INCLUDE := -I$(MU_NEW)/external/vulkan/include -I$(MU_NEW) -I. $(HB_CFLAGS)
 LIBS    := -lm -ldl -lpthread $(HB_LIBS)
 DEPEND  := -MMD -MP
+BIN_DIR := build/bin
+TEST_DIR := build/tests
 
 GLFW_SRC := context init input monitor platform vulkan window egl_context osmesa_context \
             null_init null_monitor null_window null_joystick \
@@ -36,64 +40,118 @@ lib: libmu_anim.a
 libmu_anim.a: $(LIB_OBJ) build/platform.o $(GLFW_OBJ)
 	$(AR) rcs $@ $^
 
-mu_anim: build/main.o libmu_anim.a
+mu_anim: $(BIN_DIR)/mu_anim
+
+$(BIN_DIR)/mu_anim: build/main.o libmu_anim.a | $(BIN_DIR)
 	$(CC) $^ -o $@ $(LIBS)
 
-test_anim: build/test_anim.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ)
+test_anim: $(TEST_DIR)/test_anim
+
+$(TEST_DIR)/test_anim: build/test_anim.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ) | $(TEST_DIR)
 	$(CC) $^ -o $@ $(LIBS)
 
-test_semantic_math: build/test_semantic_math.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ)
+test_semantic_math: $(TEST_DIR)/test_semantic_math
+
+$(TEST_DIR)/test_semantic_math: build/test_semantic_math.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ) | $(TEST_DIR)
 	$(CC) $^ -o $@ $(LIBS)
 
 check-math: test_semantic_math
-	./test_semantic_math
+	./$(TEST_DIR)/test_semantic_math
 
-test_dsl_authoring: build/test_dsl_authoring.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ)
+test_dsl_authoring: $(TEST_DIR)/test_dsl_authoring
+
+$(TEST_DIR)/test_dsl_authoring: build/test_dsl_authoring.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ) | $(TEST_DIR)
 	$(CC) $^ -o $@ $(LIBS)
 
 check-authoring: test_dsl_authoring
-	./test_dsl_authoring
+	./$(TEST_DIR)/test_dsl_authoring
 
-bench_reactive: build/bench_reactive.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ)
+bench_reactive: $(TEST_DIR)/bench_reactive
+
+$(TEST_DIR)/bench_reactive: build/bench_reactive.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ) | $(TEST_DIR)
 	$(CC) $^ -o $@ $(LIBS)
 
 bench-reactive: bench_reactive
-	./bench_reactive
+	./$(TEST_DIR)/bench_reactive
 
-bench_snapshot: build/bench_snapshot.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ)
+bench_snapshot: $(TEST_DIR)/bench_snapshot
+
+$(TEST_DIR)/bench_snapshot: build/bench_snapshot.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ) | $(TEST_DIR)
 	$(CC) $^ -o $@ $(LIBS)
 
-physics_cs_demo: build/physics_cs_showcase.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ)
+physics_cs_demo: $(BIN_DIR)/physics_cs_demo
+
+$(BIN_DIR)/physics_cs_demo: build/physics_cs_showcase.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ) | $(BIN_DIR)
 	$(CC) $^ -o $@ $(LIBS)
 
-graphics_pipeline_demo: build/graphics_pipeline_explainer.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ)
+graphics_pipeline_demo: $(BIN_DIR)/graphics_pipeline_demo
+
+$(BIN_DIR)/graphics_pipeline_demo: build/graphics_pipeline_explainer.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ) | $(BIN_DIR)
 	$(CC) $^ -o $@ $(LIBS)
 
-uniform_circular_motion_demo: build/uniform_circular_motion.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ)
+uniform_circular_motion_demo: $(BIN_DIR)/uniform_circular_motion_demo
+
+$(BIN_DIR)/uniform_circular_motion_demo: build/uniform_circular_motion.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ) | $(BIN_DIR)
 	$(CC) $^ -o $@ $(LIBS)
 
-quaternions_demo: build/quaternions_viz.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ)
+quaternions_demo: $(BIN_DIR)/quaternions_demo
+
+$(BIN_DIR)/quaternions_demo: build/quaternions_viz.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ) | $(BIN_DIR)
 	$(CC) $^ -o $@ $(LIBS)
 
-noise_viz_demo: build/noise_algorithms_viz.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ)
+noise_viz_demo: $(BIN_DIR)/noise_viz_demo
+
+$(BIN_DIR)/noise_viz_demo: build/noise_algorithms_viz.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ) | $(BIN_DIR)
 	$(CC) $^ -o $@ $(LIBS)
 
-threed_demo: build/threed_transitions_showcase.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ)
+threed_demo: $(BIN_DIR)/threed_demo
+
+$(BIN_DIR)/threed_demo: build/threed_transitions_showcase.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ) | $(BIN_DIR)
 	$(CC) $^ -o $@ $(LIBS)
 
-anim_dsl: build/anim_dsl_cli.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ)
+anim_dsl: $(BIN_DIR)/anim_dsl
+
+$(BIN_DIR)/anim_dsl: build/anim_dsl_cli.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ) | $(BIN_DIR)
 	$(CC) $^ -o $@ $(LIBS)
 
-anim_dsl_hot: build/anim_dsl_hot.o build/hot_common.o build/hot_watcher.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ)
+anim_dsl_hot: $(BIN_DIR)/anim_dsl_hot
+
+$(BIN_DIR)/anim_dsl_hot: build/anim_dsl_hot.o build/hot_common.o build/hot_watcher.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ) | $(BIN_DIR)
 	$(CC) $^ -o $@ $(LIBS)
 
-anim_dsl_watch: build/anim_dsl_watch.o build/hot_common.o build/hot_watcher.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ)
+anim_dsl_watch_cli: $(BIN_DIR)/anim_dsl_watch
+
+$(BIN_DIR)/anim_dsl_watch: build/anim_dsl_watch.o build/hot_common.o build/hot_watcher.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ) | $(BIN_DIR)
 	$(CC) $^ -o $@ $(LIBS)
 
-anim_dsl_daemon: build/anim_dsl_daemon.o build/hot_common.o build/hot_watcher.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ)
+anim_dsl_daemon: $(BIN_DIR)/anim_dsl_daemon
+
+$(BIN_DIR)/anim_dsl_daemon: build/anim_dsl_daemon.o build/hot_common.o build/hot_watcher.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ) | $(BIN_DIR)
 	$(CC) $^ -o $@ $(LIBS) -lpthread
 
-examples: physics_cs_demo graphics_pipeline_demo uniform_circular_motion_demo quaternions_demo noise_viz_demo threed_demo anim_dsl anim_dsl_hot anim_dsl_watch anim_dsl_daemon
+examples: physics_cs_demo graphics_pipeline_demo uniform_circular_motion_demo quaternions_demo noise_viz_demo threed_demo cpp_quickstart primes_spiral anim_dsl anim_dsl_hot anim_dsl_watch_cli anim_dsl_daemon
+
+cpp_quickstart: $(BIN_DIR)/cpp_quickstart
+
+$(BIN_DIR)/cpp_quickstart: build/quickstart_cpp.o libmu_anim.a | $(BIN_DIR)
+	$(CXX) $^ -o $@ $(LIBS)
+
+build/quickstart_cpp.o: examples/quickstart.cpp anim.hpp anim.h Makefile | build
+	$(CXX) $(CXXFLAGS) -std=c++11 -Wall -Wextra -Werror $(INCLUDE) $(DEPEND) -c $< -o $@
+
+primes_spiral: $(BIN_DIR)/primes_spiral
+
+$(BIN_DIR)/primes_spiral: build/primes_spiral_cpp.o libmu_anim.a | $(BIN_DIR)
+	$(CXX) $^ -o $@ $(LIBS)
+
+build/primes_spiral_cpp.o: examples/primes_spiral.cpp anim.hpp anim.h Makefile | build
+	$(CXX) $(CXXFLAGS) -std=c++11 -Wall -Wextra -Werror $(INCLUDE) $(DEPEND) -c $< -o $@
+
+run-cpp: libmu_anim.a | $(BIN_DIR)
+	@test -n "$(FILE)" || { echo "Usage: make run-cpp FILE=scene.cpp" >&2; exit 2; }
+	@test -f "$(FILE)" || { echo "C++ source not found: $(FILE)" >&2; exit 2; }
+	$(CXX) $(CXXFLAGS) -std=c++11 -Wall -Wextra -Werror $(INCLUDE) "$(FILE)" libmu_anim.a -o "$(BIN_DIR)/$(notdir $(basename $(FILE)))" $(LIBS)
+	./$(BIN_DIR)/$(notdir $(basename $(FILE)))
 
 build/main.o: main.c Makefile | build
 	$(CC) $(CFLAGS) $(WARN) $(INCLUDE) $(DEPEND) -c $< -o $@
@@ -182,7 +240,7 @@ build/glfw/%.o: $(MU_NEW)/external/glfw/src/%.c Makefile build/window-system | b
 build/window-system: FORCE | build
 	@echo $(WINDOW_SYSTEM) | cmp -s - $@ || echo $(WINDOW_SYSTEM) > $@
 
-build build/glfw build/wayland:
+build build/glfw build/wayland build/bin build/tests:
 	mkdir -p $@
 
 # Requires an X11/Wayland display and Vulkan; on headless Linux use
@@ -191,26 +249,26 @@ check-hot: anim_dsl_hot anim_dsl_daemon
 	python3 tests/test_hot_reload.py
 
 check: test_anim test_dsl_authoring test_semantic_math
-	./test_anim
-	./test_dsl_authoring
-	./test_semantic_math
+	./$(TEST_DIR)/test_anim
+	./$(TEST_DIR)/test_dsl_authoring
+	./$(TEST_DIR)/test_semantic_math
 
 bench: bench_snapshot
-	./bench_snapshot
+	./$(TEST_DIR)/bench_snapshot
 
 # Frame-level reveal verification (needs a GPU renderer; not part of `make test`).
 verify-reveals: anim_dsl
-	tools/verify_reveals.py examples/reveal_gallery.anim --rows 6 --cols 3 \
+	tools/verify_reveals.py --cli $(BIN_DIR)/anim_dsl examples/reveal_gallery.anim --rows 6 --cols 3 \
 		--row-duration 2.2 --scan-row 0 --scan-fps 30
 
 shot: mu_anim
-	./mu_anim --shot demo_shot.png --validate 1
+	./$(BIN_DIR)/mu_anim --shot demo_shot.png --validate 1
 
 video: mu_anim
-	./mu_anim --video demo.mp4
+	./$(BIN_DIR)/mu_anim --video demo.mp4
 
 clean:
-	rm -rf build libmu_anim.a mu_anim.pc mu_anim test_anim test_dsl_authoring test_semantic_math bench_snapshot bench_reactive physics_cs_demo graphics_pipeline_demo uniform_circular_motion_demo quaternions_demo noise_viz_demo threed_demo anim_dsl
+	rm -rf build libmu_anim.a mu_anim.pc mu_anim test_anim test_dsl_authoring test_semantic_math bench_snapshot bench_reactive physics_cs_demo graphics_pipeline_demo uniform_circular_motion_demo quaternions_demo noise_viz_demo threed_demo cpp_quickstart primes_spiral anim_dsl
 
 mu_anim.pc: Makefile
 	@printf 'prefix=%s\nexec_prefix=$${prefix}\nlibdir=$${prefix}/lib\nincludedir=$${prefix}/include\n\nName: mu_anim\nDescription: C11 + Vulkan + Slang mathematical & technical animation engine and .anim DSL\nVersion: 1.0.0\nLibs: -L$${libdir} -lmu_anim %s\nCflags: -I$${includedir}/mu_anim\n' "$(PREFIX)" "$(LIBS)" > $@
@@ -218,9 +276,9 @@ mu_anim.pc: Makefile
 install: libmu_anim.a anim_dsl mu_anim.pc
 	install -d "$(DESTDIR)$(PREFIX)/lib/pkgconfig" "$(DESTDIR)$(PREFIX)/include/mu_anim" "$(DESTDIR)$(PREFIX)/bin" "$(DESTDIR)$(PREFIX)/share/mu_anim/shaders"
 	install -m 644 libmu_anim.a "$(DESTDIR)$(PREFIX)/lib/libmu_anim.a"
-	install -m 644 anim.h anim_script.h "$(DESTDIR)$(PREFIX)/include/mu_anim/"
+	install -m 644 anim.h anim.hpp anim_script.h "$(DESTDIR)$(PREFIX)/include/mu_anim/"
 	install -m 644 mu_anim.pc "$(DESTDIR)$(PREFIX)/lib/pkgconfig/mu_anim.pc"
-	install -m 755 anim_dsl "$(DESTDIR)$(PREFIX)/bin/anim_dsl"
+	install -m 755 "$(BIN_DIR)/anim_dsl" "$(DESTDIR)$(PREFIX)/bin/anim_dsl"
 	install -m 644 shaders/anim.*.spv "$(DESTDIR)$(PREFIX)/share/mu_anim/shaders/"
 
 uninstall:
@@ -239,4 +297,7 @@ FORCE:
 
 -include $(wildcard build/*.d build/glfw/*.d)
 
-.PHONY: all lib examples check check-authoring check-hot check-math bench bench-reactive shot video install uninstall clean shaders FORCE
+.PHONY: all lib examples mu_anim anim_dsl anim_dsl_hot anim_dsl_watch_cli anim_dsl_daemon run-cpp \
+	physics_cs_demo graphics_pipeline_demo uniform_circular_motion_demo quaternions_demo noise_viz_demo threed_demo \
+	cpp_quickstart primes_spiral test_anim test_dsl_authoring test_semantic_math bench_reactive bench_snapshot \
+	check check-authoring check-hot check-math bench bench-reactive shot video install uninstall clean shaders FORCE

@@ -3,7 +3,7 @@
  *
  * This is intentionally a benchmark, not a unit test: it prints RSS, clone and
  * restore timings, and random-seek latency for a representative scene.  Run
- * with `make bench` (or `make bench_snapshot && ./bench_snapshot`).
+ * with `make bench` (or `make bench_snapshot && ./build/tests/bench_snapshot`).
  */
 #include "../third_party/mugfx/desktop/external/mu_lib/mu/mu_macros.h"
 #include "../third_party/mugfx/desktop/vk.h"

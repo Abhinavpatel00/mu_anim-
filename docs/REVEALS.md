@@ -197,7 +197,7 @@ not be advertised through the CPU registry.
 | `CUSTOM` | one CPU clip per shape per frame |
 | Plain `create()` | unchanged path; no mask upload, no extra geometry |
 
-Measured on the reference scene (`./bench_snapshot`, 64 circles, 600 random
+Measured on the reference scene (`./build/tests/bench_snapshot`, 64 circles, 600 random
 seeks, three runs):
 
 ```

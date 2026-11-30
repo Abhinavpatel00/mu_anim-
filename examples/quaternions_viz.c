@@ -8,9 +8,9 @@
  *   Act 4: Geodesic SLERP vs NLERP angular-speed comparison (mu_quat_slerp / nlerp)
  *
  * Usage:
- *   ./quaternions_demo                            Interactive preview
- *   ./quaternions_demo --shot q.png --time 15     Headless PNG shot
- *   ./quaternions_demo --video quaternions.mp4    Headless MP4 export
+ *   ./build/bin/quaternions_demo                            Interactive preview
+ *   ./build/bin/quaternions_demo --shot q.png --time 15     Headless PNG shot
+ *   ./build/bin/quaternions_demo --video quaternions.mp4    Headless MP4 export
  */
 #include "../third_party/mugfx/desktop/external/mu_lib/mu/mu_macros.h"
 #include "../third_party/mugfx/desktop/external/mu_lib/mu/mu_math.h"

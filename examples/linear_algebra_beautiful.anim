@@ -1,6 +1,6 @@
 // Linear Algebra Is Beautiful — 3Blue1Brown edition (.anim v2)
 // Flat black, Computer Modern serif, manim palette: yellow vectors, green i-hat, red j-hat.
-// Render: ./anim_dsl examples/linear_algebra_beautiful.anim --video la.mp4 --fps 30
+// Render: ./build/bin/anim_dsl examples/linear_algebra_beautiful.anim --video la.mp4 --fps 30
 
 scene { bg: #000000, tonemap: soft, fps: 30, blur: 0 }
 

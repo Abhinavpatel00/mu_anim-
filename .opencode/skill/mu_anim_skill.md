@@ -8,9 +8,9 @@ A production-grade C11 + Vulkan + Slang mathematical animation engine with a dec
 ```bash
 make -j4 all examples          # Build lib + all demos + anim_dsl
 make check                     # Run unit tests
-./anim_dsl examples/foo.anim --video out.mp4  # Render script to MP4
-./anim_dsl examples/foo.anim                # Interactive preview
-./mu_anim --video demo.mp4 --preset 1080p --blur 2
+./build/bin/anim_dsl examples/foo.anim --video out.mp4  # Render script to MP4
+./build/bin/anim_dsl examples/foo.anim                # Interactive preview
+./build/bin/mu_anim --video demo.mp4 --preset 1080p --blur 2
 ```
 
 ### Core Architecture

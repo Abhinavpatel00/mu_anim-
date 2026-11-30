@@ -9,14 +9,14 @@ This guide teaches you how to create mathematical animations using the `.anim` D
 make -j4 all examples
 
 # 2. Preview an animation interactively
-./anim_dsl examples/calculus_tangent.anim
+./build/bin/anim_dsl examples/calculus_tangent.anim
 
 # 3. Render a frame
-./anim_dsl examples/calculus_tangent.anim --shot frame.png --time 2.0
+./build/bin/anim_dsl examples/calculus_tangent.anim --shot frame.png --time 2.0
 
 # 4. Render a video
 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
-  ./anim_dsl examples/calculus_tangent.anim --video out.mp4 --fps 30 --width 640 --height 360 --blur 1
+  ./build/bin/anim_dsl examples/calculus_tangent.anim --video out.mp4 --fps 30 --width 640 --height 360 --blur 1
 ```
 
 ## Animation Structure
@@ -245,16 +245,16 @@ nano examples/my_animation.anim
 ### 3. Test Iteratively
 ```bash
 # Quick frame check
-./anim_dsl examples/my_anim.anim --shot test.png --time 1.0
+./build/bin/anim_dsl examples/my_anim.anim --shot test.png --time 1.0
 
 # Interactive preview (best for timing)
-./anim_dsl examples/my_anim.anim
+./build/bin/anim_dsl examples/my_anim.anim
 # Controls: Space=play/pause, Left/Right=scrub, 1/2/4=speed
 ```
 
 ### 4. Render Final
 ```bash
-./anim_dsl examples/my_anim.anim --video final.mp4 --fps 60 --width 1280 --height 720 --blur 2
+./build/bin/anim_dsl examples/my_anim.anim --video final.mp4 --fps 60 --width 1280 --height 720 --blur 2
 ```
 
 ## Pro Tips
@@ -343,10 +343,10 @@ play(4s) { camera -> cam_orbit }
 
 Study these built-in examples:
 ```bash
-./anim_dsl examples/calculus_tangent.anim      # Basic math + reactive
-./anim_dsl examples/uniform_circular_motion.anim # 3D + reactive kinematics
-./anim_dsl examples/reveal_gallery.anim        # Composable reveals
-./anim_dsl examples/linear_algebra_beautiful.anim # Matrix transformations
+./build/bin/anim_dsl examples/calculus_tangent.anim      # Basic math + reactive
+./build/bin/anim_dsl examples/uniform_circular_motion.anim # 3D + reactive kinematics
+./build/bin/anim_dsl examples/reveal_gallery.anim        # Composable reveals
+./build/bin/anim_dsl examples/linear_algebra_beautiful.anim # Matrix transformations
 ```
 
 ## Next Steps

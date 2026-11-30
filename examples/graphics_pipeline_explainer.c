@@ -6,9 +6,9 @@
  * and HDR Bloom + AgX tone mapping — built entirely with mu_anim.
  *
  * Usage:
- *   ./graphics_pipeline_demo                         Interactive preview
- *   ./graphics_pipeline_demo --shot f.png --time 6.5 Headless PNG shot
- *   ./graphics_pipeline_demo --video pipeline.mp4    Headless MP4 export
+ *   ./build/bin/graphics_pipeline_demo                         Interactive preview
+ *   ./build/bin/graphics_pipeline_demo --shot f.png --time 6.5 Headless PNG shot
+ *   ./build/bin/graphics_pipeline_demo --video pipeline.mp4    Headless MP4 export
  */
 #include "../third_party/mugfx/desktop/external/mu_lib/mu/mu_macros.h"
 #include "../third_party/mugfx/desktop/external/mu_lib/mu/mu_log.h"

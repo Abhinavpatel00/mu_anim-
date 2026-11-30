@@ -1,7 +1,7 @@
 // Matrix Multiplication in Graphics Programming (.anim v2)
 // A visual lecture: transforms, homogeneous coordinates, MVP chain.
-// Render with: ./anim_dsl examples/lecture_matrix.anim --shot frame.png --time N
-//             or: ./anim_dsl examples/lecture_matrix.anim --video lecture.mp4
+// Render with: ./build/bin/anim_dsl examples/lecture_matrix.anim --shot frame.png --time N
+//             or: ./build/bin/anim_dsl examples/lecture_matrix.anim --video lecture.mp4
 
 scene { bg: #030712 -> #0C142B, tonemap: agx, fps: 60, blur: 2 }
 

@@ -6,7 +6,7 @@ Run the example after building:
 
 ```bash
 make anim_dsl anim_dsl_hot
-./anim_dsl_hot examples/authoring_features.anim --watch
+./build/bin/anim_dsl_hot examples/authoring_features.anim --watch
 make check-authoring
 ```
 
@@ -69,7 +69,7 @@ Reactive bindings created inside a component capture a snapshot of its per-insta
 
 ## Tests and limitations
 
-`make check-authoring` exercises time seeking, object and tracker bindings, component isolation and captured parameters, and invalid inputs including dependency cycles. `make check` runs these tests as well as the existing engine suite. The example can be rendered with `./anim_dsl examples/authoring_features.anim --shot /tmp/example.png --time 1.5`.
+`make check-authoring` exercises time seeking, object and tracker bindings, component isolation and captured parameters, and invalid inputs including dependency cycles. `make check` runs these tests as well as the existing engine suite. The example can be rendered with `./build/bin/anim_dsl examples/authoring_features.anim --shot /tmp/example.png --time 1.5`.
 
 This first iteration does not yet provide arbitrary property expressions, nested keyframe timelines, component-specific animation methods, automatic algebraic equation matching, audio synchronization, a language server or every feature in the longer roadmap.
 

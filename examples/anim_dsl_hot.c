@@ -1,9 +1,9 @@
 /*
  * anim_dsl_hot.c — anim_dsl with real hot reloading.
  *
- *   ./anim_dsl_hot script.anim --watch            interactive, live-reloads on save
- *   ./anim_dsl_hot script.anim --watch --shot o.png --time 2.5
- *   ./anim_dsl_hot script.anim --watch --video o.mp4
+ *   ./build/bin/anim_dsl_hot script.anim --watch            interactive, live-reloads on save
+ *   ./build/bin/anim_dsl_hot script.anim --watch --shot o.png --time 2.5
+ *   ./build/bin/anim_dsl_hot script.anim --watch --video o.mp4
  *
  * Reloads are triggered by: saving the file (robust to atomic-rename editors),
  * pressing 'R' in the window, or `kill -USR1 <pid>`. The GPU context, window and

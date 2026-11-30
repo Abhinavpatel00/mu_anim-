@@ -6,9 +6,9 @@
  * highlights of v = omega * R and a_c = v^2 / R.
  *
  * Usage:
- *   ./uniform_circular_motion_demo                         Interactive preview
- *   ./uniform_circular_motion_demo --shot out.png --time 8 Headless PNG shot
- *   ./uniform_circular_motion_demo --video ucm.mp4         Headless MP4 export
+ *   ./build/bin/uniform_circular_motion_demo                         Interactive preview
+ *   ./build/bin/uniform_circular_motion_demo --shot out.png --time 8 Headless PNG shot
+ *   ./build/bin/uniform_circular_motion_demo --video ucm.mp4         Headless MP4 export
  */
 #include "../third_party/mugfx/desktop/external/mu_lib/mu/mu_macros.h"
 #include "../third_party/mugfx/desktop/external/mu_lib/mu/mu_log.h"

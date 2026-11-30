@@ -4,7 +4,7 @@
  *
  * Build & run:
  *   make threed_demo
- *   ./threed_demo --lowres --video threed_showcase.mp4
+ *   ./build/bin/threed_demo --lowres --video threed_showcase.mp4
  */
 
 #include "../third_party/mugfx/desktop/external/mu_lib/mu/mu_macros.h"

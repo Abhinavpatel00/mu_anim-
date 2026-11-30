@@ -3,9 +3,9 @@
  * Demonstrates how concise Physics & CS videos are with anim_phys_* and anim_cs_*.
  *
  * Usage:
- *   ./physics_cs_demo                         Interactive preview
- *   ./physics_cs_demo --shot out.png --time 2 Headless PNG shot
- *   ./physics_cs_demo --video physics_cs.mp4  Headless MP4 export
+ *   ./build/bin/physics_cs_demo                         Interactive preview
+ *   ./build/bin/physics_cs_demo --shot out.png --time 2 Headless PNG shot
+ *   ./build/bin/physics_cs_demo --video physics_cs.mp4  Headless MP4 export
  */
 #include "../third_party/mugfx/desktop/external/mu_lib/mu/mu_macros.h"
 #include "../third_party/mugfx/desktop/external/mu_lib/mu/mu_log.h"

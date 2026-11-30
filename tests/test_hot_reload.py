@@ -23,7 +23,7 @@ def wait_for(process, log, text, count=1, timeout=20):
 
 
 def command(*args):
-    return subprocess.run([str(ROOT / "anim_dsl_daemon"), *args],
+    return subprocess.run([str(ROOT / "build" / "bin" / "anim_dsl_daemon"), *args],
                           capture_output=True, text=True, timeout=10, check=True)
 
 
@@ -32,7 +32,7 @@ def exercise(binary, daemon):
         folder = Path(temp)
         script, log = folder / "scene.anim", folder / "preview.log"
         script.write_text("c = circle(1)\nshow(c)\n")
-        args = [str(ROOT / binary), str(script), "--daemon" if daemon else "--watch",
+        args = [str(ROOT / "build" / "bin" / binary), str(script), "--daemon" if daemon else "--watch",
                 "--width", "320", "--height", "240", "--validate", "1"]
         # stdbuf ensures logs are observable even when redirected to a file.
         with log.open("wb") as out:

@@ -192,7 +192,7 @@ kill_anim_dsl() {
 
 run_anim_dsl() {
     echo ">>> Running anim_dsl ${ARGS[*]}"
-    setsid ./anim_dsl "$SCRIPT_ABS" "${ARGS[@]}" &
+    setsid ./build/bin/anim_dsl "$SCRIPT_ABS" "${ARGS[@]}" &
     PID=$!
     echo "    Started with PID $PID (PGID $PID)"
 }

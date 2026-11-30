@@ -2,9 +2,9 @@
  * examples/anim_dsl_cli.c — Standalone CLI runner for mu_anim (.anim) DSL scripts.
  *
  * Usage:
- *   ./anim_dsl script.anim                       (interactive window)
- *   ./anim_dsl script.anim --shot out.png --time 2.5
- *   ./anim_dsl script.anim --lowres --video out.mp4
+ *   ./build/bin/anim_dsl script.anim                       (interactive window)
+ *   ./build/bin/anim_dsl script.anim --shot out.png --time 2.5
+ *   ./build/bin/anim_dsl script.anim --lowres --video out.mp4
  */
 
 #include "../third_party/mugfx/desktop/external/mu_lib/mu/mu_macros.h"

@@ -68,7 +68,7 @@ contract, cost model, and `tools/verify_reveals.py` (frame-level no-pop checks).
 Gallery: `examples/reveal_gallery.anim`.
 
 ```bash
-./anim_dsl examples/reveal_gallery.anim --video reveal_gallery.mp4
+./build/bin/anim_dsl examples/reveal_gallery.anim --video reveal_gallery.mp4
 make anim_dsl && tools/verify_reveals.py examples/reveal_gallery.anim \
     --rows 6 --cols 3 --row-duration 2.2 --scan-row 0 --scan-fps 30
 ```
@@ -82,7 +82,7 @@ make -j4 all examples
 # Run automated unit, >5,000-cubic stress, 3D surface, Physics+CS, .anim DSL, and Vulkan validation tests
 make check
 
-# Install static library, public headers (anim.h, anim_script.h), precompiled SPIR-V shaders, anim_dsl, and mu_anim.pc
+# Install static library, public headers (anim.h, anim.hpp, anim_script.h), precompiled SPIR-V shaders, anim_dsl, and mu_anim.pc
 sudo make install PREFIX=/usr/local
 ```
 
@@ -114,33 +114,70 @@ Compile and link cleanly outside the repo via `pkg-config`:
 ```bash
 cc -std=c11 app.c $(pkg-config --cflags --libs mu_anim) -o app
 ```
+
+### Concise C++ authoring
+
+`anim.hpp` is a C++11 authoring layer over the same C engine. It owns the scene,
+timeline and render context with RAII and provides chainable mobjects,
+animation batches, timelines/seeking, camera and reveal controls, trackers,
+plotting, 3D geometry, graphs, physics/CS diagrams, and MP4/GIF/PNG export:
+
+```cpp
+#include "anim.hpp"
+using namespace mu_anim;
+
+Scene scene;
+auto ball = scene.circle(0.5f).fill(hex(0x38BDF8)).move_to(v3(-2, 0));
+scene.play(1.0f, Create(ball));
+scene.play(2.0f, ball.animate().shift(v3(4, 0)), Indicate(ball));
+scene.render_mp4("out.mp4");
+```
+
+Run any C++ scene directly through the Makefile, for example
+`make run-cpp FILE=rh.cpp`. It builds to `build/bin/rh` and runs it. The
+included quickstart can also be built with `make cpp_quickstart`; all generated
+executables stay under `build/bin/` (or build the full showcase set with
+`make examples`).
+Installation places `anim.hpp` next to the C headers, so downstream code can
+include it as `<mu_anim/anim.hpp>` and link with a C++ compiler. The complete C
+API remains available through the included `anim.h`; `Scene::native_scene()`,
+`Scene::native_timeline()`, `Mobject::native_id()`, and
+`Animation::from_native()` provide direct access for lower-level operations.
+
+The prime-number visualization is a runnable example:
+
+```bash
+make primes_spiral
+./build/bin/primes_spiral  # writes build/primes_spiral.mp4
+```
+
 Shaders are resolved automatically from `$MU_ANIM_SHADER_DIR`, `./shaders/`, or `$(PREFIX)/share/mu_anim/shaders/`.
 
 ## Running the `.anim` DSL & Showcase Binaries
 
 ```bash
 # Render any .anim script to MP4, PNG, or interactive preview window
-./anim_dsl examples/calculus_tangent.anim --video calculus_tangent.mp4
-./anim_dsl examples/uniform_circular_motion.anim --shot preview.png --time 5.0
-./anim_dsl examples/text_animations_showcase.anim   # interactive preview window
+./build/bin/anim_dsl examples/calculus_tangent.anim --video calculus_tangent.mp4
+./build/bin/anim_dsl examples/uniform_circular_motion.anim --shot preview.png --time 5.0
+./build/bin/anim_dsl examples/text_animations_showcase.anim   # interactive preview window
 
 # Export the 24.45s 5-act Real-Time Graphics Pipeline explainer MP4 (1280x720@60fps, AgX + 2x motion blur)
-./graphics_pipeline_demo --video graphics_pipeline.mp4 --fps 60 --blur 2
+./build/bin/graphics_pipeline_demo --video graphics_pipeline.mp4 --fps 60 --blur 2
 
 # Export the 12.7s Physics & CS toolkit showcase MP4 (1280x720@60fps, 2x motion blur)
-./physics_cs_demo --video physics_cs_demo.mp4 --fps 60 --blur 2
+./build/bin/physics_cs_demo --video physics_cs_demo.mp4 --fps 60 --blur 2
 
 # Export a single PNG frame (headless Vulkan, with validation layers)
-./mu_anim --shot frame.png --time 11.0 --validate 1 --stats 1
+./build/bin/mu_anim --shot frame.png --time 11.0 --validate 1 --stats 1
 
 # Export the 15.6s 4-act 1280x720@60fps showcase MP4 with 2x temporal motion blur
-./mu_anim --video demo.mp4 --fps 60 --width 1280 --height 720 --blur 2
+./build/bin/mu_anim --video demo.mp4 --fps 60 --width 1280 --height 720 --blur 2
 
 # Export 1080p60 / 4K / vertical social preset
-./mu_anim --video out_1080p.mp4 --preset 1080p --blur 2
+./build/bin/mu_anim --video out_1080p.mp4 --preset 1080p --blur 2
 
 # Launch interactive preview window
-./mu_anim
+./build/bin/mu_anim
 ```
 
 ## Hot reloading `.anim` scripts
@@ -152,11 +189,11 @@ preview that updates the instant you save — no relaunch, no lost camera angle.
 ```bash
 # Interactive preview that reloads on every save. Press 'r' to force a reload,
 # or `kill -USR1 <pid>` from another shell:
-./anim_dsl_hot examples/calculus_tangent.anim --watch
+./build/bin/anim_dsl_hot examples/calculus_tangent.anim --watch
 
 # One-shot headless exports still work exactly as before:
-./anim_dsl_hot examples/calculus_tangent.anim --shot frame.png --time 2.0
-./anim_dsl_hot examples/calculus_tangent.anim --video out.mp4
+./build/bin/anim_dsl_hot examples/calculus_tangent.anim --shot frame.png --time 2.0
+./build/bin/anim_dsl_hot examples/calculus_tangent.anim --video out.mp4
 ```
 
 The watcher detects normal saves and atomic rename-saves (used by many editors),
@@ -173,10 +210,10 @@ For long sessions you can run a persistent daemon that holds the GPU open and
 reloads on demand (file save, `--reload`, or SIGUSR1):
 
 ```bash
-./anim_dsl_daemon examples/calculus_tangent.anim --daemon
+./build/bin/anim_dsl_daemon examples/calculus_tangent.anim --daemon
 # later, from any shell:
-./anim_dsl_daemon --reload          # or: kill -USR1 <pid>  |  or just save the file
-./anim_dsl_daemon --quit            # stop the daemon
+./build/bin/anim_dsl_daemon --reload          # or: kill -USR1 <pid>  |  or just save the file
+./build/bin/anim_dsl_daemon --quit            # stop the daemon
 ```
 
 ### Loops in `.anim` scripts

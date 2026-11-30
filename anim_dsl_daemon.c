@@ -1,9 +1,9 @@
 /*
  * anim_dsl_daemon.c — Daemon for hot reload (keeps GPU alive)
  *
- *   Run once:   ./anim_dsl_daemon script.anim --daemon
- *   Then reload: ./anim_dsl_daemon --reload        (or `kill -USR1 <pid>`, or just save the file)
- *   Stop:        ./anim_dsl_daemon --quit          (or close the window / `kill <pid>`)
+ *   Run once:   ./build/bin/anim_dsl_daemon script.anim --daemon
+ *   Then reload: ./build/bin/anim_dsl_daemon --reload        (or `kill -USR1 <pid>`, or just save the file)
+ *   Stop:        ./build/bin/anim_dsl_daemon --quit          (or close the window / `kill <pid>`)
  *
  * The daemon opens the window/GPU once and runs anim_run_interactive_hot(), which
  * re-parses the script in place whenever a reload is requested — preserving the

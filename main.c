@@ -2,10 +2,10 @@
  * main.c — flagship 4-act beyond-Manim showcase for mu_anim.
  *
  * Usage:
- *   ./mu_anim                          Interactive preview (Space/Left/Right/B/H/C/Drag/Wheel/F2/Esc)
- *   ./mu_anim --shot out.png           Render single frame to PNG (headless)
- *   ./mu_anim --shot out.png --time 9  Render frame at t=9.0s to PNG
- *   ./mu_anim --video demo.mp4         Export full MP4 via triple-buffered ffmpeg pipe (headless)
+ *   ./build/bin/mu_anim                          Interactive preview (Space/Left/Right/B/H/C/Drag/Wheel/F2/Esc)
+ *   ./build/bin/mu_anim --shot out.png           Render single frame to PNG (headless)
+ *   ./build/bin/mu_anim --shot out.png --time 9  Render frame at t=9.0s to PNG
+ *   ./build/bin/mu_anim --video demo.mp4         Export full MP4 via triple-buffered ffmpeg pipe (headless)
  *   options: --width N --height N --fps N --blur N --preset 720p|1080p|4k|vertical|square
  *            --validate 0|1 --stats 0|1 --alpha 0|1
  */
