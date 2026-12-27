@@ -31,7 +31,7 @@ PLATFORM_FLAGS :=
 endif
 
 GLFW_OBJ := $(GLFW_SRC:%=build/glfw/%.o)
-LIB_OBJ  := build/anim.o build/anim_svg.o build/anim_pcs.o build/anim_extra.o build/anim_render.o build/anim_script.o build/vk.o build/mu.o
+LIB_OBJ  := build/anim.o build/anim_svg.o build/anim_pcs.o build/anim_extra.o build/anim_render.o build/anim_script.o build/anim_features.o build/vk.o build/mu.o
 
 all: libmu_anim.a mu_anim anim_dsl
 
@@ -65,6 +65,22 @@ $(TEST_DIR)/test_dsl_authoring: build/test_dsl_authoring.o build/platform.o $(LI
 
 check-authoring: test_dsl_authoring
 	./$(TEST_DIR)/test_dsl_authoring
+
+test_layout_api: $(TEST_DIR)/test_layout_api
+
+$(TEST_DIR)/test_layout_api: build/test_layout_api.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ) | $(TEST_DIR)
+	$(CC) $^ -o $@ $(LIBS)
+
+check-layout: test_layout_api
+	./$(TEST_DIR)/test_layout_api
+
+test_all_features: $(TEST_DIR)/test_all_features
+
+$(TEST_DIR)/test_all_features: build/test_all_features.o build/platform.o $(LIB_OBJ) $(GLFW_OBJ) | $(TEST_DIR)
+	$(CC) $^ -o $@ $(LIBS)
+
+check-features: test_all_features
+	./$(TEST_DIR)/test_all_features
 
 bench_reactive: $(TEST_DIR)/bench_reactive
 
@@ -198,6 +214,12 @@ build/test_semantic_math.o: tests/test_semantic_math.c anim.h anim_script.h Make
 build/test_dsl_authoring.o: tests/test_dsl_authoring.c anim.h anim_internal.h anim_script.h Makefile | build
 	$(CC) $(CFLAGS) $(WARN) $(INCLUDE) $(DEPEND) -c $< -o $@
 
+build/test_layout_api.o: tests/test_layout_api.c anim.h anim_script.h Makefile | build
+	$(CC) $(CFLAGS) $(WARN) $(INCLUDE) $(DEPEND) -c $< -o $@
+
+build/test_all_features.o: tests/test_all_features.c anim.h anim_script.h Makefile | build
+	$(CC) $(CFLAGS) $(WARN) $(INCLUDE) $(DEPEND) -c $< -o $@
+
 build/test_anim.o: tests/test_anim.c anim.h anim_script.h Makefile | build
 	$(CC) $(CFLAGS) $(WARN) $(INCLUDE) $(DEPEND) -c $< -o $@
 
@@ -225,6 +247,9 @@ build/anim_render.o: anim_render.c anim.h anim_internal.h Makefile | build
 build/anim_script.o: anim_script.c anim_script.h anim.h anim_internal.h Makefile | build
 	$(CC) $(CFLAGS) $(WARN) $(INCLUDE) $(DEPEND) -c $< -o $@
 
+build/anim_features.o: anim_features.c anim.h anim_internal.h Makefile | build
+	$(CC) $(CFLAGS) $(WARN) $(INCLUDE) $(DEPEND) -c $< -o $@
+
 build/vk.o: $(MU_NEW)/vk.c Makefile | build
 	$(CC) $(CFLAGS) $(WARN) $(INCLUDE) $(DEPEND) -c $< -o $@
 
@@ -248,10 +273,16 @@ build build/glfw build/wayland build/bin build/tests:
 check-hot: anim_dsl_hot anim_dsl_daemon
 	python3 tests/test_hot_reload.py
 
-check: test_anim test_dsl_authoring test_semantic_math
+check: test_anim test_dsl_authoring test_semantic_math test_layout_api test_all_features
 	./$(TEST_DIR)/test_anim
 	./$(TEST_DIR)/test_dsl_authoring
 	./$(TEST_DIR)/test_semantic_math
+	./$(TEST_DIR)/test_layout_api
+	./$(TEST_DIR)/test_all_features
+
+check-san:
+	$(MAKE) -B CFLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer" \
+		LIBS="$(LIBS) -fsanitize=address,undefined" check
 
 bench: bench_snapshot
 	./$(TEST_DIR)/bench_snapshot
@@ -273,18 +304,22 @@ clean:
 mu_anim.pc: Makefile
 	@printf 'prefix=%s\nexec_prefix=$${prefix}\nlibdir=$${prefix}/lib\nincludedir=$${prefix}/include\n\nName: mu_anim\nDescription: C11 + Vulkan + Slang mathematical & technical animation engine and .anim DSL\nVersion: 1.0.0\nLibs: -L$${libdir} -lmu_anim %s\nCflags: -I$${includedir}/mu_anim\n' "$(PREFIX)" "$(LIBS)" > $@
 
-install: libmu_anim.a anim_dsl mu_anim.pc
+install: libmu_anim.a anim_dsl anim_dsl_hot anim_dsl_watch_cli anim_dsl_daemon mu_anim.pc
 	install -d "$(DESTDIR)$(PREFIX)/lib/pkgconfig" "$(DESTDIR)$(PREFIX)/include/mu_anim" "$(DESTDIR)$(PREFIX)/bin" "$(DESTDIR)$(PREFIX)/share/mu_anim/shaders"
 	install -m 644 libmu_anim.a "$(DESTDIR)$(PREFIX)/lib/libmu_anim.a"
 	install -m 644 anim.h anim.hpp anim_script.h "$(DESTDIR)$(PREFIX)/include/mu_anim/"
 	install -m 644 mu_anim.pc "$(DESTDIR)$(PREFIX)/lib/pkgconfig/mu_anim.pc"
 	install -m 755 "$(BIN_DIR)/anim_dsl" "$(DESTDIR)$(PREFIX)/bin/anim_dsl"
+	install -m 755 "$(BIN_DIR)/anim_dsl_hot" "$(DESTDIR)$(PREFIX)/bin/anim_dsl_hot"
+	install -m 755 "$(BIN_DIR)/anim_dsl_watch" "$(DESTDIR)$(PREFIX)/bin/anim_dsl_watch"
+	install -m 755 "$(BIN_DIR)/anim_dsl_daemon" "$(DESTDIR)$(PREFIX)/bin/anim_dsl_daemon"
 	install -m 644 shaders/anim.*.spv "$(DESTDIR)$(PREFIX)/share/mu_anim/shaders/"
 
 uninstall:
 	rm -rf "$(DESTDIR)$(PREFIX)/include/mu_anim" "$(DESTDIR)$(PREFIX)/share/mu_anim" \
 	       "$(DESTDIR)$(PREFIX)/lib/libmu_anim.a" "$(DESTDIR)$(PREFIX)/lib/pkgconfig/mu_anim.pc" \
-	       "$(DESTDIR)$(PREFIX)/bin/anim_dsl"
+	       "$(DESTDIR)$(PREFIX)/bin/anim_dsl" "$(DESTDIR)$(PREFIX)/bin/anim_dsl_hot" \
+	       "$(DESTDIR)$(PREFIX)/bin/anim_dsl_watch" "$(DESTDIR)$(PREFIX)/bin/anim_dsl_daemon"
 
 shaders:
 	for ep in vs_screen fs_bg vs_surface3d fs_surface3d vs_band fs_band fs_band_depth fs_accum_blit fs_bloom_prefilter fs_bloom_down fs_bloom_up fs_composite; do \
@@ -299,5 +334,5 @@ FORCE:
 
 .PHONY: all lib examples mu_anim anim_dsl anim_dsl_hot anim_dsl_watch_cli anim_dsl_daemon run-cpp \
 	physics_cs_demo graphics_pipeline_demo uniform_circular_motion_demo quaternions_demo noise_viz_demo threed_demo \
-	cpp_quickstart primes_spiral test_anim test_dsl_authoring test_semantic_math bench_reactive bench_snapshot \
-	check check-authoring check-hot check-math bench bench-reactive shot video install uninstall clean shaders FORCE
+	cpp_quickstart primes_spiral test_anim test_dsl_authoring test_semantic_math test_layout_api test_all_features bench_reactive bench_snapshot \
+	check check-authoring check-hot check-math check-layout check-features check-san bench bench-reactive shot video install uninstall clean shaders FORCE

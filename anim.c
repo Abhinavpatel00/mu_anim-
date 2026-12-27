@@ -4,10 +4,11 @@
  */
 #define MU_SAVE_IMPLEMENTATION
 #include "anim_internal.h"
+#include <pthread.h>
 
 /* ----------------------------------------------------------- error tracking */
 
-static char g_anim_err[512];
+_Thread_local static char g_anim_err[512];
 
 void anim__set_error(const char *fmt, ...)
 {
@@ -27,7 +28,8 @@ typedef struct RevealOperator {
     uint32_t           capabilities;
 } RevealOperator;
 
-static RevealOperator g_reveal_ops[32];
+static pthread_mutex_t g_reveal_ops_mu = PTHREAD_MUTEX_INITIALIZER;
+static RevealOperator  g_reveal_ops[32];
 
 uint32_t anim_reveal_register_operator(const char *name, AnimCustomRevealFn fn,
                                        void *user, uint32_t capabilities)
@@ -38,6 +40,7 @@ uint32_t anim_reveal_register_operator(const char *name, AnimCustomRevealFn fn,
         anim__set_error("anim_reveal_register_operator: name and callback are required");
         return 0u;
     }
+    pthread_mutex_lock(&g_reveal_ops_mu);
     for (i = 0u; i < MU_ARRAY_COUNT(g_reveal_ops); ++i)
     {
         if (g_reveal_ops[i].used && strcmp(g_reveal_ops[i].name, name) == 0)
@@ -45,6 +48,7 @@ uint32_t anim_reveal_register_operator(const char *name, AnimCustomRevealFn fn,
             g_reveal_ops[i].fn           = fn;
             g_reveal_ops[i].user         = user;
             g_reveal_ops[i].capabilities = capabilities | ANIM_REVEAL_CAP_CPU;
+            pthread_mutex_unlock(&g_reveal_ops_mu);
             return i + 1u;
         }
     }
@@ -57,42 +61,57 @@ uint32_t anim_reveal_register_operator(const char *name, AnimCustomRevealFn fn,
             g_reveal_ops[i].user = user;
             g_reveal_ops[i].capabilities = capabilities | ANIM_REVEAL_CAP_CPU;
             snprintf(g_reveal_ops[i].name, sizeof g_reveal_ops[i].name, "%s", name);
+            pthread_mutex_unlock(&g_reveal_ops_mu);
             return i + 1u;
         }
     }
+    pthread_mutex_unlock(&g_reveal_ops_mu);
     anim__set_error("anim_reveal_register_operator: registry full");
     return 0u;
 }
 
 bool anim_reveal_unregister_operator(uint32_t id)
 {
-    if (id == 0u || id > MU_ARRAY_COUNT(g_reveal_ops) || !g_reveal_ops[id - 1u].used)
+    bool ok = false;
+    if (id == 0u || id > MU_ARRAY_COUNT(g_reveal_ops))
         return false;
-    memset(&g_reveal_ops[id - 1u], 0, sizeof g_reveal_ops[id - 1u]);
-    return true;
+    pthread_mutex_lock(&g_reveal_ops_mu);
+    if (g_reveal_ops[id - 1u].used)
+    {
+        memset(&g_reveal_ops[id - 1u], 0, sizeof g_reveal_ops[id - 1u]);
+        ok = true;
+    }
+    pthread_mutex_unlock(&g_reveal_ops_mu);
+    return ok;
 }
 
 AnimReveal anim_reveal_from_operator(const char *name)
 {
-    AnimReveal       r = anim_reveal_default(ANIM_REVEAL_KIND_CUSTOM);
-    const RevealOperator *op = NULL;
-    uint32_t         i;
+    AnimReveal r     = anim_reveal_default(ANIM_REVEAL_KIND_CUSTOM);
+    bool       found = false;
+    uint32_t   i;
     if (name)
+    {
+        pthread_mutex_lock(&g_reveal_ops_mu);
         for (i = 0u; i < MU_ARRAY_COUNT(g_reveal_ops); ++i)
+        {
             if (g_reveal_ops[i].used && strcmp(g_reveal_ops[i].name, name) == 0)
             {
-                op = &g_reveal_ops[i];
+                r.kind         = ANIM_REVEAL_KIND_CUSTOM;
+                r.custom       = g_reveal_ops[i].fn;
+                r.user         = g_reveal_ops[i].user;
+                r.capabilities = g_reveal_ops[i].capabilities;
+                found          = true;
                 break;
             }
-    if (!op)
+        }
+        pthread_mutex_unlock(&g_reveal_ops_mu);
+    }
+    if (!found)
     {
         anim__set_error("anim_reveal_from_operator: '%s' not registered", name ? name : "(null)");
         return r;
     }
-    r.kind         = ANIM_REVEAL_KIND_CUSTOM;
-    r.custom       = op->fn;
-    r.user         = op->user;
-    r.capabilities = op->capabilities;
     return r;
 }
 
@@ -490,6 +509,7 @@ AnimScene *anim_scene_create(void)
     MU_ASSERT(s->cubics != NULL && s->subpaths != NULL && s->surf_verts != NULL && s->surf_indices != NULL);
 
     s->camera = anim_camera_default();
+    s->aspect = ANIM_WORLD_W_16_9 / ANIM_WORLD_H;
     s->bg_top = ANIM_BG_3B1B;
     s->bg_bot = anim_hex(0x090B12);
     s->color_interp_space = ANIM_COLOR_SPACE_OKLAB;
@@ -2808,18 +2828,784 @@ void anim_arrange_in_grid(AnimScene *s, const AnimId *ids, uint32_t count, uint3
     }
 }
 
+void anim_scene_set_aspect(AnimScene *s, float aspect)
+{
+    if (!s || !isfinite(aspect) || aspect <= 0.05f)
+        return;
+    s->aspect = aspect;
+}
+
+float anim_scene_aspect(const AnimScene *s)
+{
+    if (!s || !isfinite(s->aspect) || s->aspect <= 0.05f)
+        return ANIM_WORLD_W_16_9 / ANIM_WORLD_H;
+    return s->aspect;
+}
+
+AnimRect anim_scene_frame_rect(const AnimScene *s, float margin)
+{
+    float    aspect = anim_scene_aspect(s);
+    float    fh     = s ? (s->camera.frame_height / MU_MAX(s->camera.zoom, 0.05f)) : ANIM_WORLD_H;
+    float    fw     = fh * aspect;
+    float    cx     = s ? s->camera.target.x : 0.0f;
+    float    cy     = s ? s->camera.target.y : 0.0f;
+    float    hw     = MU_MAX(0.5f * fw - margin, 0.0f);
+    float    hh     = MU_MAX(0.5f * fh - margin, 0.0f);
+    return (AnimRect){ cx - hw, cy - hh, cx + hw, cy + hh };
+}
+
+AnimRect anim_scene_region(const AnimScene *s, const char *name, float margin)
+{
+    AnimRect f  = anim_scene_frame_rect(s, margin);
+    float    w  = f.x_max - f.x_min;
+    float    h  = f.y_max - f.y_min;
+    float    cx = 0.5f * (f.x_min + f.x_max);
+    float    cy = 0.5f * (f.y_min + f.y_max);
+    if (!name || !name[0] || strcmp(name, "frame") == 0 || strcmp(name, "full") == 0)
+        return f;
+    if (strcmp(name, "left") == 0)   return (AnimRect){ f.x_min, f.y_min, cx, f.y_max };
+    if (strcmp(name, "right") == 0)  return (AnimRect){ cx, f.y_min, f.x_max, f.y_max };
+    if (strcmp(name, "top") == 0)    return (AnimRect){ f.x_min, cy, f.x_max, f.y_max };
+    if (strcmp(name, "bottom") == 0) return (AnimRect){ f.x_min, f.y_min, f.x_max, cy };
+    if (strcmp(name, "header") == 0) return (AnimRect){ f.x_min, f.y_max - 0.18f * h, f.x_max, f.y_max };
+    if (strcmp(name, "footer") == 0) return (AnimRect){ f.x_min, f.y_min, f.x_max, f.y_min + 0.14f * h };
+    if (strcmp(name, "body") == 0)   return (AnimRect){ f.x_min, f.y_min + 0.14f * h, f.x_max, f.y_max - 0.18f * h };
+    if (strcmp(name, "center") == 0) return (AnimRect){ cx - 0.30f * w, cy - 0.30f * h, cx + 0.30f * w, cy + 0.30f * h };
+    if (strcmp(name, "tl") == 0)     return (AnimRect){ f.x_min, cy, cx, f.y_max };
+    if (strcmp(name, "tr") == 0)     return (AnimRect){ cx, cy, f.x_max, f.y_max };
+    if (strcmp(name, "bl") == 0)     return (AnimRect){ f.x_min, f.y_min, cx, cy };
+    if (strcmp(name, "br") == 0)     return (AnimRect){ cx, f.y_min, f.x_max, cy };
+    anim__set_error("anim_scene_region: unknown region '%s'", name);
+    return f;
+}
+
+static AnimVec3 anchor_from_bbox(AnimVec3 mn, AnimVec3 mx, AnimAnchor a)
+{
+    float cx = 0.5f * (mn.x + mx.x);
+    float cy = 0.5f * (mn.y + mx.y);
+    float cz = 0.5f * (mn.z + mx.z);
+    switch (a)
+    {
+        case ANIM_ANCHOR_TOP:    return ANIM_V3(cx,   mx.y, cz);
+        case ANIM_ANCHOR_BOTTOM: return ANIM_V3(cx,   mn.y, cz);
+        case ANIM_ANCHOR_LEFT:   return ANIM_V3(mn.x, cy,   cz);
+        case ANIM_ANCHOR_RIGHT:  return ANIM_V3(mx.x, cy,   cz);
+        case ANIM_ANCHOR_TL:     return ANIM_V3(mn.x, mx.y, cz);
+        case ANIM_ANCHOR_TR:     return ANIM_V3(mx.x, mx.y, cz);
+        case ANIM_ANCHOR_BL:     return ANIM_V3(mn.x, mn.y, cz);
+        case ANIM_ANCHOR_BR:     return ANIM_V3(mx.x, mn.y, cz);
+        case ANIM_ANCHOR_CENTER:
+        default:                 return ANIM_V3(cx,   cy,   cz);
+    }
+}
+
+static AnimVec3 anchor_outward_dir(AnimAnchor a)
+{
+    const float d = 0.70710678f;
+    switch (a)
+    {
+        case ANIM_ANCHOR_TOP:    return ANIM_V3(0.0f,  1.0f, 0.0f);
+        case ANIM_ANCHOR_BOTTOM: return ANIM_V3(0.0f, -1.0f, 0.0f);
+        case ANIM_ANCHOR_LEFT:   return ANIM_V3(-1.0f, 0.0f, 0.0f);
+        case ANIM_ANCHOR_RIGHT:  return ANIM_V3( 1.0f, 0.0f, 0.0f);
+        case ANIM_ANCHOR_TL:     return ANIM_V3(-d,  d, 0.0f);
+        case ANIM_ANCHOR_TR:     return ANIM_V3( d,  d, 0.0f);
+        case ANIM_ANCHOR_BL:     return ANIM_V3(-d, -d, 0.0f);
+        case ANIM_ANCHOR_BR:     return ANIM_V3( d, -d, 0.0f);
+        case ANIM_ANCHOR_CENTER:
+        default:                 return ANIM_V3( d,  d, 0.0f);
+    }
+}
+
+AnimVec3 anim_anchor(const AnimScene *s, AnimId id, AnimAnchor anchor)
+{
+    AnimVec3 mn, mx;
+    anim_bbox_world(s, id, &mn, &mx);
+    return anchor_from_bbox(mn, mx, anchor);
+}
+
+void anim_place_anchor(AnimScene *s, AnimId id, AnimAnchor my_anchor, AnimId ref, AnimAnchor ref_anchor, AnimVec3 offset)
+{
+    AnimVec3 my_pt, ref_pt, delta;
+    if (!anim__hot_const(s, id) || !anim__hot_const(s, ref))
+        return;
+    my_pt  = anim_anchor(s, id, my_anchor);
+    ref_pt = anim_anchor(s, ref, ref_anchor);
+    delta  = ANIM_V3((ref_pt.x + offset.x) - my_pt.x,
+                     (ref_pt.y + offset.y) - my_pt.y,
+                     (ref_pt.z + offset.z) - my_pt.z);
+    anim_shift(s, id, delta);
+}
+
+typedef struct PinAnchorCtx {
+    AnimId     ref;
+    AnimAnchor my_anchor;
+    AnimAnchor ref_anchor;
+    AnimVec3   offset;
+} PinAnchorCtx;
+
+static void upd_pin_anchor(AnimScene *s, AnimId target, float dt, void *user)
+{
+    const PinAnchorCtx *ctx = (const PinAnchorCtx *)user;
+    (void)dt;
+    anim_place_anchor(s, target, ctx->my_anchor, ctx->ref, ctx->ref_anchor, ctx->offset);
+}
+
+void anim_pin_anchor(AnimScene *s, AnimId id, AnimAnchor my_anchor, AnimId ref, AnimAnchor ref_anchor, AnimVec3 offset)
+{
+    PinAnchorCtx *ctx;
+    if (!anim__hot(s, id) || !anim__hot_const(s, ref))
+        return;
+    anim_place_anchor(s, id, my_anchor, ref, ref_anchor, offset);
+    ctx = (PinAnchorCtx *)malloc(sizeof *ctx);
+    if (!ctx)
+        return;
+    ctx->ref        = ref;
+    ctx->my_anchor  = my_anchor;
+    ctx->ref_anchor = ref_anchor;
+    ctx->offset     = offset;
+    anim__own_resource(s, ctx, free);
+    anim_add_updater(s, id, upd_pin_anchor, ctx, &ref, 1u, NULL, 0u);
+}
+
+void anim_fit_in_rect(AnimScene *s, AnimId id, AnimRect rect, float pad, bool allow_upscale)
+{
+    AnimVec3 mn, mx;
+    float    w, h, aw, ah, sx, sy, f;
+    float    cx, cy;
+    if (!anim__hot(s, id))
+        return;
+    anim_bbox_world(s, id, &mn, &mx);
+    w  = mx.x - mn.x;
+    h  = mx.y - mn.y;
+    aw = MU_MAX((rect.x_max - rect.x_min) - 2.0f * pad, 1e-4f);
+    ah = MU_MAX((rect.y_max - rect.y_min) - 2.0f * pad, 1e-4f);
+    if (w > 1e-5f || h > 1e-5f)
+    {
+        sx = w > 1e-5f ? (aw / w) : 1e30f;
+        sy = h > 1e-5f ? (ah / h) : 1e30f;
+        f  = MU_MIN(sx, sy);
+        if (!allow_upscale)
+            f = MU_MIN(f, 1.0f);
+        if (f < 1e20f && fabsf(f - 1.0f) > 1e-5f)
+            anim_scale(s, id, f);
+    }
+    cx = 0.5f * (rect.x_min + rect.x_max);
+    cy = 0.5f * (rect.y_min + rect.y_max);
+    anim_move_to(s, id, ANIM_V3(cx, cy, 0.5f * (mn.z + mx.z)));
+}
+
+void anim_fit_in_frame(AnimScene *s, AnimId id, float margin, bool allow_upscale)
+{
+    anim_fit_in_rect(s, id, anim_scene_frame_rect(s, margin), 0.0f, allow_upscale);
+}
+
+static void layout_linear(AnimScene *s, const AnimId *ids, uint32_t count, bool horizontal, const AnimLayoutOpts *opts_in)
+{
+    AnimLayoutOpts opts;
+    float         *ws, *hs;
+    float          total_main = 0.0f, max_cross = 0.0f;
+    float          gap, start_main, cur_main, avail_main = 0.0f;
+    float          cx = 0.0f, cy = 0.0f;
+    uint32_t       i;
+
+    if (!s || !ids || count == 0u)
+        return;
+    memset(&opts, 0, sizeof opts);
+    opts.gap   = 0.25f;
+    opts.align = ANIM_LAYOUT_ALIGN_CENTER;
+    opts.justify = ANIM_JUSTIFY_CENTER;
+    if (opts_in)
+        opts = *opts_in;
+    gap = opts.gap;
+
+    ws = (float *)malloc((size_t)count * sizeof *ws);
+    hs = (float *)malloc((size_t)count * sizeof *hs);
+    if (!ws || !hs)
+    {
+        free(ws);
+        free(hs);
+        return;
+    }
+
+    for (i = 0u; i < count; ++i)
+    {
+        AnimVec3 mn, mx;
+        anim_bbox_world(s, ids[i], &mn, &mx);
+        ws[i] = mx.x - mn.x;
+        hs[i] = mx.y - mn.y;
+        total_main += horizontal ? ws[i] : hs[i];
+        max_cross   = MU_MAX(max_cross, horizontal ? hs[i] : ws[i]);
+    }
+
+    if (opts.has_fit)
+    {
+        float fw = MU_MAX((opts.fit_rect.x_max - opts.fit_rect.x_min) - 2.0f * opts.pad, 1e-4f);
+        float fh = MU_MAX((opts.fit_rect.y_max - opts.fit_rect.y_min) - 2.0f * opts.pad, 1e-4f);
+        avail_main = horizontal ? fw : fh;
+        cx = 0.5f * (opts.fit_rect.x_min + opts.fit_rect.x_max);
+        cy = 0.5f * (opts.fit_rect.y_min + opts.fit_rect.y_max);
+    }
+    else
+    {
+        avail_main = total_main + gap * (float)(count - 1u);
+    }
+
+    if (opts.justify == ANIM_JUSTIFY_SPACE_BETWEEN && count > 1u && opts.has_fit)
+        gap = (avail_main - total_main) / (float)(count - 1u);
+    else if (opts.justify == ANIM_JUSTIFY_SPACE_EVENLY && opts.has_fit)
+        gap = (avail_main - total_main) / (float)(count + 1u);
+
+    total_main += gap * (float)(count - 1u);
+    if (opts.justify == ANIM_JUSTIFY_START && opts.has_fit)
+        start_main = (horizontal ? (opts.fit_rect.x_min + opts.pad) : (opts.fit_rect.y_max - opts.pad));
+    else if (opts.justify == ANIM_JUSTIFY_END && opts.has_fit)
+        start_main = horizontal ? (opts.fit_rect.x_max - opts.pad - total_main)
+                                : (opts.fit_rect.y_min + opts.pad + total_main);
+    else if (opts.justify == ANIM_JUSTIFY_SPACE_EVENLY && opts.has_fit)
+        start_main = horizontal ? (opts.fit_rect.x_min + opts.pad + gap)
+                                : (opts.fit_rect.y_max - opts.pad - gap);
+    else
+        start_main = horizontal ? (cx - 0.5f * total_main) : (cy + 0.5f * total_main);
+
+    cur_main = start_main;
+    for (i = 0u; i < count; ++i)
+    {
+        float    w = ws[i], h = hs[i];
+        AnimVec3 pos;
+        float    cross;
+        if (horizontal)
+        {
+            if (opts.align == ANIM_LAYOUT_ALIGN_START)      cross = cy + 0.5f * max_cross - 0.5f * h;
+            else if (opts.align == ANIM_LAYOUT_ALIGN_END)   cross = cy - 0.5f * max_cross + 0.5f * h;
+            else                                            cross = cy;
+            pos = ANIM_V3(cur_main + 0.5f * w, cross, 0.0f);
+            cur_main += w + gap;
+        }
+        else
+        {
+            if (opts.align == ANIM_LAYOUT_ALIGN_START)      cross = cx - 0.5f * max_cross + 0.5f * w;
+            else if (opts.align == ANIM_LAYOUT_ALIGN_END)   cross = cx + 0.5f * max_cross - 0.5f * w;
+            else                                            cross = cx;
+            pos = ANIM_V3(cross, cur_main - 0.5f * h, 0.0f);
+            cur_main -= h + gap;
+        }
+        anim_move_to(s, ids[i], pos);
+    }
+
+    free(ws);
+    free(hs);
+
+    if (opts.has_fit)
+    {
+        AnimVec3 bmin = ANIM_V3(1e30f, 1e30f, 0.0f), bmax = ANIM_V3(-1e30f, -1e30f, 0.0f);
+        float    bw, bh, aw, ah, f;
+        for (i = 0u; i < count; ++i)
+        {
+            AnimVec3 mn, mx;
+            anim_bbox_world(s, ids[i], &mn, &mx);
+            bmin.x = MU_MIN(bmin.x, mn.x); bmin.y = MU_MIN(bmin.y, mn.y);
+            bmax.x = MU_MAX(bmax.x, mx.x); bmax.y = MU_MAX(bmax.y, mx.y);
+        }
+        bw = bmax.x - bmin.x;
+        bh = bmax.y - bmin.y;
+        aw = MU_MAX((opts.fit_rect.x_max - opts.fit_rect.x_min) - 2.0f * opts.pad, 1e-4f);
+        ah = MU_MAX((opts.fit_rect.y_max - opts.fit_rect.y_min) - 2.0f * opts.pad, 1e-4f);
+        if (bw > 1e-5f || bh > 1e-5f)
+        {
+            float sx = bw > 1e-5f ? (aw / bw) : 1e30f;
+            float sy = bh > 1e-5f ? (ah / bh) : 1e30f;
+            f = MU_MIN(sx, sy);
+            if (!opts.allow_upscale)
+                f = MU_MIN(f, 1.0f);
+            if (f < 1e20f && fabsf(f - 1.0f) > 1e-5f)
+            {
+                float gx = 0.5f * (bmin.x + bmax.x);
+                float gy = 0.5f * (bmin.y + bmax.y);
+                for (i = 0u; i < count; ++i)
+                {
+                    AnimVec3 c = anim_center(s, ids[i]);
+                    anim_scale(s, ids[i], f);
+                    anim_move_to(s, ids[i], ANIM_V3(cx + (c.x - gx) * f, cy + (c.y - gy) * f, c.z));
+                }
+            }
+        }
+    }
+}
+
+void anim_layout_row(AnimScene *s, const AnimId *ids, uint32_t count, const AnimLayoutOpts *opts)
+{
+    layout_linear(s, ids, count, true, opts);
+}
+
+void anim_layout_col(AnimScene *s, const AnimId *ids, uint32_t count, const AnimLayoutOpts *opts)
+{
+    layout_linear(s, ids, count, false, opts);
+}
+
+void anim_layout_stack(AnimScene *s, const AnimId *ids, uint32_t count, const AnimLayoutOpts *opts_in)
+{
+    AnimVec3 target = ANIM_ORIGIN;
+    uint32_t i;
+    if (!s || !ids || count == 0u)
+        return;
+    if (opts_in && opts_in->has_fit)
+        target = ANIM_V3(0.5f * (opts_in->fit_rect.x_min + opts_in->fit_rect.x_max),
+                         0.5f * (opts_in->fit_rect.y_min + opts_in->fit_rect.y_max), 0.0f);
+    for (i = 0u; i < count; ++i)
+    {
+        if (opts_in && opts_in->has_fit)
+            anim_fit_in_rect(s, ids[i], opts_in->fit_rect, opts_in->pad, opts_in->allow_upscale);
+        else
+            anim_move_to(s, ids[i], target);
+    }
+}
+
+void anim_layout_grid(AnimScene *s, const AnimId *ids, uint32_t count, uint32_t rows, uint32_t cols, const AnimLayoutOpts *opts_in)
+{
+    AnimLayoutOpts opts;
+    float          hg, vg;
+    uint32_t       i;
+    if (!s || !ids || count == 0u)
+        return;
+    memset(&opts, 0, sizeof opts);
+    opts.gap = 0.25f;
+    if (opts_in)
+        opts = *opts_in;
+    hg = opts.h_gap > 0.0f ? opts.h_gap : opts.gap;
+    vg = opts.v_gap > 0.0f ? opts.v_gap : opts.gap;
+    if (cols == 0u && rows == 0u)
+    {
+        cols = (uint32_t)ceilf(sqrtf((float)count));
+        rows = (count + cols - 1u) / cols;
+    }
+    else if (cols == 0u)
+        cols = (count + rows - 1u) / rows;
+    else if (rows == 0u)
+        rows = (count + cols - 1u) / cols;
+    anim_arrange_in_grid(s, ids, count, rows, cols, hg, vg);
+    if (opts.has_fit)
+    {
+        AnimVec3 bmin = ANIM_V3(1e30f, 1e30f, 0.0f), bmax = ANIM_V3(-1e30f, -1e30f, 0.0f);
+        float    bw, bh, aw, ah, cx, cy, f;
+        for (i = 0u; i < count; ++i)
+        {
+            AnimVec3 mn, mx;
+            anim_bbox_world(s, ids[i], &mn, &mx);
+            bmin.x = MU_MIN(bmin.x, mn.x); bmin.y = MU_MIN(bmin.y, mn.y);
+            bmax.x = MU_MAX(bmax.x, mx.x); bmax.y = MU_MAX(bmax.y, mx.y);
+        }
+        bw = bmax.x - bmin.x;
+        bh = bmax.y - bmin.y;
+        aw = MU_MAX((opts.fit_rect.x_max - opts.fit_rect.x_min) - 2.0f * opts.pad, 1e-4f);
+        ah = MU_MAX((opts.fit_rect.y_max - opts.fit_rect.y_min) - 2.0f * opts.pad, 1e-4f);
+        cx = 0.5f * (opts.fit_rect.x_min + opts.fit_rect.x_max);
+        cy = 0.5f * (opts.fit_rect.y_min + opts.fit_rect.y_max);
+        f  = MU_MIN(bw > 1e-5f ? (aw / bw) : 1e30f, bh > 1e-5f ? (ah / bh) : 1e30f);
+        if (!opts.allow_upscale)
+            f = MU_MIN(f, 1.0f);
+        if (f < 1e20f)
+        {
+            float gx = 0.5f * (bmin.x + bmax.x);
+            float gy = 0.5f * (bmin.y + bmax.y);
+            for (i = 0u; i < count; ++i)
+            {
+                AnimVec3 c = anim_center(s, ids[i]);
+                if (fabsf(f - 1.0f) > 1e-5f)
+                    anim_scale(s, ids[i], f);
+                anim_move_to(s, ids[i], ANIM_V3(cx + (c.x - gx) * f, cy + (c.y - gy) * f, c.z));
+            }
+        }
+    }
+}
+
+void anim_layout_split(AnimScene *s, AnimId a, AnimId b, float ratio, float gap, bool vertical, float margin)
+{
+    AnimRect f = anim_scene_frame_rect(s, margin);
+    float    r = MU_CLAMP(ratio, 0.1f, 0.9f);
+    AnimRect ra, rb;
+    if (vertical)
+    {
+        float mid = f.y_max - (f.y_max - f.y_min) * r;
+        ra = (AnimRect){ f.x_min, mid + 0.5f * gap, f.x_max, f.y_max };
+        rb = (AnimRect){ f.x_min, f.y_min, f.x_max, mid - 0.5f * gap };
+    }
+    else
+    {
+        float mid = f.x_min + (f.x_max - f.x_min) * r;
+        ra = (AnimRect){ f.x_min, f.y_min, mid - 0.5f * gap, f.y_max };
+        rb = (AnimRect){ mid + 0.5f * gap, f.y_min, f.x_max, f.y_max };
+    }
+    anim_fit_in_rect(s, a, ra, 0.0f, false);
+    anim_fit_in_rect(s, b, rb, 0.0f, false);
+}
+
+static void clip_segment_to_bboxes(const AnimScene *s, AnimId a, AnimId b, float buff,
+                                   AnimVec3 *out_p0, AnimVec3 *out_p1)
+{
+    AnimVec3 mna, mxa, mnb, mxb, ca, cb;
+    float    dx, dy, len, ha_x, ha_y, hb_x, hb_y, ta, tb;
+
+    anim_bbox_world(s, a, &mna, &mxa);
+    anim_bbox_world(s, b, &mnb, &mxb);
+    ca = ANIM_V3(0.5f * (mna.x + mxa.x), 0.5f * (mna.y + mxa.y), 0.5f * (mna.z + mxa.z));
+    cb = ANIM_V3(0.5f * (mnb.x + mxb.x), 0.5f * (mnb.y + mxb.y), 0.5f * (mnb.z + mxb.z));
+    dx = cb.x - ca.x;
+    dy = cb.y - ca.y;
+    len = sqrtf(dx * dx + dy * dy);
+    if (len < 1e-5f)
+    {
+        *out_p0 = ca;
+        *out_p1 = cb;
+        return;
+    }
+    dx /= len;
+    dy /= len;
+    ha_x = 0.5f * (mxa.x - mna.x) + buff;
+    ha_y = 0.5f * (mxa.y - mna.y) + buff;
+    hb_x = 0.5f * (mxb.x - mnb.x) + buff;
+    hb_y = 0.5f * (mxb.y - mnb.y) + buff;
+    ta = MU_MIN(fabsf(dx) > 1e-5f ? (ha_x / fabsf(dx)) : 1e30f,
+                fabsf(dy) > 1e-5f ? (ha_y / fabsf(dy)) : 1e30f);
+    tb = MU_MIN(fabsf(dx) > 1e-5f ? (hb_x / fabsf(dx)) : 1e30f,
+                fabsf(dy) > 1e-5f ? (hb_y / fabsf(dy)) : 1e30f);
+    if (ta + tb >= len)
+    {
+        AnimVec3 mid = ANIM_V3(0.5f * (ca.x + cb.x), 0.5f * (ca.y + cb.y), 0.5f * (ca.z + cb.z));
+        *out_p0 = mid;
+        *out_p1 = mid;
+        return;
+    }
+    *out_p0 = ANIM_V3(ca.x + dx * ta, ca.y + dy * ta, ca.z);
+    *out_p1 = ANIM_V3(cb.x - dx * tb, cb.y - dy * tb, cb.z);
+}
+
+typedef struct ConnectorCtx {
+    AnimId a;
+    AnimId b;
+    float  buff;
+    float  tip_len;
+    float  tip_width;
+    bool   is_arrow;
+} ConnectorCtx;
+
+static void upd_connector(AnimScene *s, AnimId target, float dt, void *user)
+{
+    const ConnectorCtx *ctx = (const ConnectorCtx *)user;
+    AnimVec3 p0, p1;
+    (void)dt;
+    clip_segment_to_bboxes(s, ctx->a, ctx->b, ctx->buff, &p0, &p1);
+    if (ctx->is_arrow)
+    {
+        anim__arrow_set(s, target, p0, p1, ctx->tip_len, ctx->tip_width);
+    }
+    else
+    {
+        anim_vmob_clear_paths(s, target);
+        anim_vmob_begin_subpath(s, target, p0);
+        anim_vmob_line_to(s, target, p1);
+    }
+}
+
+AnimId anim_line_between(AnimScene *s, AnimId a, AnimId b, float buff, bool live)
+{
+    AnimVec3 p0, p1;
+    AnimId   ln;
+    if (!anim__hot_const(s, a) || !anim__hot_const(s, b))
+        return ANIM_ID_NIL;
+    clip_segment_to_bboxes(s, a, b, buff, &p0, &p1);
+    ln = anim_line(s, p0, p1);
+    if (live && ANIM_ID_VALID(ln))
+    {
+        ConnectorCtx *ctx = (ConnectorCtx *)malloc(sizeof *ctx);
+        if (ctx)
+        {
+            AnimId deps[2] = { a, b };
+            ctx->a = a; ctx->b = b; ctx->buff = buff;
+            ctx->tip_len = 0.0f; ctx->tip_width = 0.0f; ctx->is_arrow = false;
+            anim__own_resource(s, ctx, free);
+            anim_add_updater(s, ln, upd_connector, ctx, deps, 2u, NULL, 0u);
+        }
+    }
+    return ln;
+}
+
+AnimId anim_arrow_between(AnimScene *s, AnimId a, AnimId b, float buff, float tip_len, float tip_width, bool live)
+{
+    AnimVec3 p0, p1;
+    AnimId   ar;
+    if (!anim__hot_const(s, a) || !anim__hot_const(s, b))
+        return ANIM_ID_NIL;
+    clip_segment_to_bboxes(s, a, b, buff, &p0, &p1);
+    ar = anim_arrow(s, p0, p1, tip_len, tip_width);
+    if (live && ANIM_ID_VALID(ar))
+    {
+        ConnectorCtx *ctx = (ConnectorCtx *)malloc(sizeof *ctx);
+        if (ctx)
+        {
+            AnimId deps[2] = { a, b };
+            ctx->a = a; ctx->b = b; ctx->buff = buff;
+            ctx->tip_len = tip_len; ctx->tip_width = tip_width; ctx->is_arrow = true;
+            anim__own_resource(s, ctx, free);
+            anim_add_updater(s, ar, upd_connector, ctx, deps, 2u, NULL, 0u);
+        }
+    }
+    return ar;
+}
+
+typedef struct CalloutOnCtx {
+    AnimId     target;
+    AnimAnchor side;
+    float      dist;
+} CalloutOnCtx;
+
+static void upd_callout_on(AnimScene *s, AnimId grp, float dt, void *user)
+{
+    const CalloutOnCtx *ctx = (const CalloutOnCtx *)user;
+    AnimVec3 tp, dir, bc, old_bc, dbox, mn, mx, edge_pt, elbow_pt;
+    AnimId   leader = anim_child_at(s, grp, 0u);
+    AnimId   dot    = anim_child_at(s, grp, 1u);
+    AnimId   box    = anim_child_at(s, grp, 2u);
+    AnimId   lbl    = anim_child_at(s, grp, 3u);
+    float    bw, bh, dx, dy;
+    (void)dt;
+    if (!ANIM_ID_VALID(leader) || !ANIM_ID_VALID(dot) || !ANIM_ID_VALID(box) || !ANIM_ID_VALID(lbl))
+        return;
+    tp     = anim_anchor(s, ctx->target, ctx->side);
+    dir    = anchor_outward_dir(ctx->side);
+    anim_bbox_world(s, box, &mn, &mx);
+    bw     = mx.x - mn.x;
+    bh     = mx.y - mn.y;
+    old_bc = ANIM_V3(0.5f * (mn.x + mx.x), 0.5f * (mn.y + mx.y), 0.5f * (mn.z + mx.z));
+    bc     = ANIM_V3(tp.x + dir.x * (ctx->dist + 0.5f * bw),
+                     tp.y + dir.y * (ctx->dist + 0.5f * bh),
+                     tp.z);
+    dbox   = ANIM_V3(bc.x - old_bc.x, bc.y - old_bc.y, bc.z - old_bc.z);
+    anim_shift(s, box, dbox);
+    anim_shift(s, lbl, dbox);
+    anim_move_to(s, dot, tp);
+    dx = bc.x - tp.x;
+    dy = bc.y - tp.y;
+    if (fabsf(dx) >= fabsf(dy))
+    {
+        float sx = dx >= 0.0f ? -0.5f * bw : 0.5f * bw;
+        edge_pt  = ANIM_V3(bc.x + sx, bc.y, bc.z);
+        elbow_pt = ANIM_V3(tp.x + 0.55f * (edge_pt.x - tp.x), edge_pt.y, 0.5f * (tp.z + bc.z));
+    }
+    else
+    {
+        float sy = dy >= 0.0f ? -0.5f * bh : 0.5f * bh;
+        edge_pt  = ANIM_V3(bc.x, bc.y + sy, bc.z);
+        elbow_pt = ANIM_V3(edge_pt.x, tp.y + 0.55f * (edge_pt.y - tp.y), 0.5f * (tp.z + bc.z));
+    }
+    anim_vmob_clear_paths(s, leader);
+    anim_vmob_begin_subpath(s, leader, tp);
+    anim_vmob_line_to(s, leader, elbow_pt);
+    anim_vmob_line_to(s, leader, edge_pt);
+}
+
+AnimId anim_callout_on(AnimScene *s, AnimId target, AnimAnchor side, float dist, const char *label,
+                       const char *font_path, AnimColor accent_color, bool live)
+{
+    AnimVec3 tp, dir, bc;
+    AnimId   grp;
+    float    d = (dist > 0.0f) ? dist : 0.75f;
+    if (!anim__hot_const(s, target))
+        return ANIM_ID_NIL;
+    tp  = anim_anchor(s, target, side);
+    dir = anchor_outward_dir(side);
+    bc  = ANIM_V3(tp.x + dir.x * (d + 0.6f), tp.y + dir.y * (d + 0.25f), tp.z);
+    grp = anim_callout(s, tp, bc, label, font_path, accent_color);
+    if (ANIM_ID_VALID(grp))
+    {
+        CalloutOnCtx stack_ctx = { target, side, d };
+        upd_callout_on(s, grp, 0.0f, &stack_ctx);
+        if (live)
+        {
+            CalloutOnCtx *ctx = (CalloutOnCtx *)malloc(sizeof *ctx);
+            if (ctx)
+            {
+                *ctx = stack_ctx;
+                anim__own_resource(s, ctx, free);
+                anim_add_updater(s, grp, upd_callout_on, ctx, &target, 1u, NULL, 0u);
+            }
+        }
+    }
+    return grp;
+}
+
+AnimId anim_wrap_box(AnimScene *s, AnimId target, float pad, float corner_radius,
+                     AnimColor fill, AnimColor stroke, float stroke_width)
+{
+    AnimVec3 mn, mx;
+    float    bw, bh, cr;
+    AnimId   box, grp;
+    AnimId   kids[2];
+    if (!anim__hot_const(s, target))
+        return ANIM_ID_NIL;
+    anim_bbox_world(s, target, &mn, &mx);
+    bw = MU_MAX((mx.x - mn.x) + 2.0f * pad, 0.1f);
+    bh = MU_MAX((mx.y - mn.y) + 2.0f * pad, 0.1f);
+    cr = MU_CLAMP(corner_radius, 0.0f, 0.45f * MU_MIN(bw, bh));
+    box = anim_rounded_rect(s, bw, bh, cr);
+    anim_move_to(s, box, ANIM_V3(0.5f * (mn.x + mx.x), 0.5f * (mn.y + mx.y), mn.z - 0.01f));
+    anim_set_fill(s, box, fill, false);
+    anim_set_stroke(s, box, stroke, stroke_width, false);
+    kids[0] = box;
+    kids[1] = target;
+    grp = anim_group(s, kids, 2u);
+    return grp;
+}
+
+static void layout_report_push(AnimLayoutReport *r, uint32_t *cap, const AnimLayoutIssue *issue)
+{
+    if (r->issue_count >= *cap)
+    {
+        uint32_t         nc  = (*cap > 0u) ? (*cap * 2u) : 16u;
+        AnimLayoutIssue *arr = (AnimLayoutIssue *)realloc(r->issues, (size_t)nc * sizeof *arr);
+        if (!arr)
+            return;
+        r->issues = arr;
+        *cap      = nc;
+    }
+    r->issues[r->issue_count++] = *issue;
+}
+
+bool anim_layout_check(AnimScene *s, float margin, AnimLayoutReport *out_report)
+{
+    AnimRect  frame;
+    AnimId   *roots = NULL;
+    AnimRect *rects = NULL;
+    uint32_t  n = 0u, rcap = 0u, icap = 0u, i, j;
+
+    if (!out_report)
+        return false;
+    memset(out_report, 0, sizeof *out_report);
+    if (!s)
+        return false;
+
+    anim__sync_world_mats(s);
+    frame = anim_scene_frame_rect(s, margin);
+
+    for (i = 1u; i < s->mob_used && i < s->mob_cap; ++i)
+    {
+        const VMobHot *h = &s->hot[i];
+        AnimVec3       mn, mx;
+        AnimId         id;
+        if (!h->alive || !h->in_scene || h->parent != 0u || !h->visible || h->opacity <= 1e-4f)
+            continue;
+        id = (AnimId){ i, h->gen };
+        anim_bbox_world(s, id, &mn, &mx);
+        if (n >= rcap)
+        {
+            uint32_t  nc = rcap ? (rcap * 2u) : 64u;
+            AnimId   *nr = (AnimId *)realloc(roots, (size_t)nc * sizeof *nr);
+            AnimRect *nb = (AnimRect *)realloc(rects, (size_t)nc * sizeof *nb);
+            if (!nr || !nb)
+            {
+                free(nr ? nr : roots);
+                free(nb ? nb : rects);
+                return false;
+            }
+            roots = nr;
+            rects = nb;
+            rcap  = nc;
+        }
+        roots[n] = id;
+        rects[n] = (AnimRect){ mn.x, mn.y, mx.x, mx.y };
+        n++;
+    }
+    out_report->checked_count = n;
+
+    for (i = 0u; i < n; ++i)
+    {
+        AnimRect a  = rects[i];
+        float    aw = a.x_max - a.x_min;
+        float    ah = a.y_max - a.y_min;
+        const VMobCold *ca = &s->cold[roots[i].index];
+
+        if (aw <= 1e-4f && ah <= 1e-4f)
+        {
+            AnimLayoutIssue iss;
+            memset(&iss, 0, sizeof iss);
+            iss.kind = ANIM_LAYOUT_DEGENERATE;
+            iss.a    = roots[i];
+            snprintf(iss.tag_a, sizeof iss.tag_a, "%s", ca->tag);
+            iss.rect = a;
+            layout_report_push(out_report, &icap, &iss);
+            out_report->degenerate_count++;
+            continue;
+        }
+
+        {
+            float ov_l = MU_MAX(frame.x_min - a.x_min, 0.0f);
+            float ov_r = MU_MAX(a.x_max - frame.x_max, 0.0f);
+            float ov_b = MU_MAX(frame.y_min - a.y_min, 0.0f);
+            float ov_t = MU_MAX(a.y_max - frame.y_max, 0.0f);
+            float over = MU_MAX(MU_MAX(ov_l, ov_r), MU_MAX(ov_b, ov_t));
+            if (over > 1e-3f)
+            {
+                AnimLayoutIssue iss;
+                memset(&iss, 0, sizeof iss);
+                iss.kind   = ANIM_LAYOUT_OUT_OF_FRAME;
+                iss.a      = roots[i];
+                snprintf(iss.tag_a, sizeof iss.tag_a, "%s", ca->tag);
+                iss.amount = over;
+                iss.rect   = a;
+                layout_report_push(out_report, &icap, &iss);
+                out_report->out_of_frame_count++;
+            }
+        }
+
+        for (j = i + 1u; j < n; ++j)
+        {
+            AnimRect b  = rects[j];
+            float    ox = MU_MIN(a.x_max, b.x_max) - MU_MAX(a.x_min, b.x_min);
+            float    oy = MU_MIN(a.y_max, b.y_max) - MU_MAX(a.y_min, b.y_min);
+            if (ox > 1e-3f && oy > 1e-3f)
+            {
+                AnimLayoutIssue iss;
+                memset(&iss, 0, sizeof iss);
+                iss.kind = ANIM_LAYOUT_OVERLAP;
+                iss.a    = roots[i];
+                iss.b    = roots[j];
+                snprintf(iss.tag_a, sizeof iss.tag_a, "%s", ca->tag);
+                snprintf(iss.tag_b, sizeof iss.tag_b, "%s", s->cold[roots[j].index].tag);
+                iss.amount = MU_MIN(ox, oy);
+                iss.rect   = (AnimRect){
+                    MU_MAX(a.x_min, b.x_min), MU_MAX(a.y_min, b.y_min),
+                    MU_MIN(a.x_max, b.x_max), MU_MIN(a.y_max, b.y_max)
+                };
+                layout_report_push(out_report, &icap, &iss);
+                out_report->overlap_count++;
+            }
+        }
+    }
+
+    free(roots);
+    free(rects);
+    return out_report->overlap_count == 0u && out_report->out_of_frame_count == 0u;
+}
+
+void anim_layout_report_free(AnimLayoutReport *report)
+{
+    if (!report)
+        return;
+    free(report->issues);
+    memset(report, 0, sizeof *report);
+}
+
 void anim_to_edge(AnimScene *s, AnimId id, AnimVec3 dir, float buff)
 {
     AnimVec3 mn, mx;
-    float    hw = 0.5f * ANIM_WORLD_W_16_9;
-    float    hh = 0.5f * ANIM_WORLD_H;
+    AnimRect f     = anim_scene_frame_rect(s, buff);
     AnimVec3 delta = ANIM_ORIGIN;
 
     anim_bbox_world(s, id, &mn, &mx);
-    if (dir.x > 0.5f)       delta.x = (hw - buff) - mx.x;
-    else if (dir.x < -0.5f) delta.x = (-hw + buff) - mn.x;
-    if (dir.y > 0.5f)       delta.y = (hh - buff) - mx.y;
-    else if (dir.y < -0.5f) delta.y = (-hh + buff) - mn.y;
+    if (dir.x > 0.5f)       delta.x = f.x_max - mx.x;
+    else if (dir.x < -0.5f) delta.x = f.x_min - mn.x;
+    if (dir.y > 0.5f)       delta.y = f.y_max - mx.y;
+    else if (dir.y < -0.5f) delta.y = f.y_min - mn.y;
     anim_shift(s, id, delta);
 }
 
@@ -4490,6 +5276,20 @@ void anim_eval_updaters(AnimScene *s, float dt)
             s->sim_accum = 0.0f;
     }
     run_updaters_mode(s, dt, false);
+    if (s->cam_follow_active && anim__hot_const(s, s->cam_follow_target))
+    {
+        AnimVec3 goal = anim_center(s, s->cam_follow_target);
+        float    k    = (s->cam_follow_smooth > 1e-4f && dt > 0.0f)
+                        ? (1.0f - expf(-dt / s->cam_follow_smooth))
+                        : 1.0f;
+        AnimVec3 cur  = s->camera.target;
+        AnimVec3 nxt  = ANIM_V3(cur.x + (goal.x - cur.x) * k,
+                                cur.y + (goal.y - cur.y) * k,
+                                cur.z + (goal.z - cur.z) * k);
+        anim_camera_move_to(&s->camera, nxt);
+        if (s->cam_follow_zoom > 0.05f)
+            s->camera.zoom += (s->cam_follow_zoom - s->camera.zoom) * k;
+    }
 }
 
 void anim_scene_step_updaters(AnimScene *s, float total_dt, float max_substep)
@@ -5113,10 +5913,12 @@ AnimScene *anim__snapshot_clone(const AnimScene *src)
     for (i = 0u; i < src->mob_used; ++i)
         if (src->hot[i].alive)
             used = i + 1u;
+    uint32_t   snap_slots = MU_MAX(used, 1u);
     dst->mob_cap  = src->mob_cap;
     dst->mob_used = used;
-    dst->hot      = (VMobHot *)malloc((size_t)src->mob_cap * sizeof *dst->hot);
-    dst->cold     = (VMobCold *)malloc((size_t)src->mob_cap * sizeof *dst->cold);
+    dst->hot      = (VMobHot *)malloc((size_t)snap_slots * sizeof *dst->hot);
+    dst->cold     = (VMobCold *)malloc((size_t)snap_slots * sizeof *dst->cold);
+    MU_ASSERT(dst->hot != NULL && dst->cold != NULL);
     if (used > 0u)
     {
         memcpy(dst->hot, src->hot, (size_t)used * sizeof *dst->hot);
@@ -5168,6 +5970,13 @@ AnimScene *anim__snapshot_clone(const AnimScene *src)
     dst->updater_seq          = src->updater_seq;
 
     dst->camera               = src->camera;
+    dst->aspect               = src->aspect;
+    dst->cam_follow_active    = src->cam_follow_active;
+    dst->cam_follow_target    = src->cam_follow_target;
+    dst->cam_follow_zoom      = src->cam_follow_zoom;
+    dst->cam_follow_smooth    = src->cam_follow_smooth;
+    dst->shot_count           = src->shot_count;
+    memcpy(dst->shots, src->shots, sizeof dst->shots);
     dst->ambient_cam_active   = src->ambient_cam_active;
     dst->ambient_cam_illusion = src->ambient_cam_illusion;
     dst->ambient_d_az         = src->ambient_d_az;
@@ -5192,7 +6001,18 @@ AnimScene *anim__snapshot_clone(const AnimScene *src)
     dst->light_count        = src->light_count;
     dst->ambient_color      = src->ambient_color;
     dst->ambient_intensity  = src->ambient_intensity;
-    dst->fog                = src->fog;
+    dst->fog                  = src->fog;
+    dst->bg_shader_mode       = src->bg_shader_mode;
+    dst->bg_shader_scale      = src->bg_shader_scale;
+    dst->bg_shader_intensity  = src->bg_shader_intensity;
+    dst->spotlight_enable     = src->spotlight_enable;
+    dst->spotlight_magnify    = src->spotlight_magnify;
+    dst->spotlight_center     = src->spotlight_center;
+    dst->spotlight_radius     = src->spotlight_radius;
+    dst->spotlight_dim_or_mag = src->spotlight_dim_or_mag;
+    dst->clip_plane_enabled   = src->clip_plane_enabled;
+    dst->clip_plane_normal    = src->clip_plane_normal;
+    dst->clip_plane_offset    = src->clip_plane_offset;
     dst->saved_camera       = src->saved_camera;
     dst->has_saved_camera   = src->has_saved_camera;
     dst->sim_time           = src->sim_time;
@@ -5217,8 +6037,11 @@ void anim__snapshot_restore(AnimScene *dst, const AnimScene *snap)
        snapshot beyond `used` is never touched. */
     if (used > dst->mob_used)
         dst->mob_used = used;
-    memcpy(dst->hot, snap->hot, (size_t)used * sizeof *dst->hot);
-    memcpy(dst->cold, snap->cold, (size_t)used * sizeof *dst->cold);
+    if (used > 0u)
+    {
+        memcpy(dst->hot, snap->hot, (size_t)used * sizeof *dst->hot);
+        memcpy(dst->cold, snap->cold, (size_t)used * sizeof *dst->cold);
+    }
     /* Mobjects allocated after this snapshot was taken no longer exist. */
     for (i = used; i < dst->mob_cap; ++i)
     {
@@ -5291,6 +6114,13 @@ void anim__snapshot_restore(AnimScene *dst, const AnimScene *snap)
     dst->updater_seq          = snap->updater_seq;
 
     dst->camera               = snap->camera;
+    dst->aspect               = snap->aspect;
+    dst->cam_follow_active    = snap->cam_follow_active;
+    dst->cam_follow_target    = snap->cam_follow_target;
+    dst->cam_follow_zoom      = snap->cam_follow_zoom;
+    dst->cam_follow_smooth    = snap->cam_follow_smooth;
+    dst->shot_count           = snap->shot_count;
+    memcpy(dst->shots, snap->shots, sizeof dst->shots);
     dst->ambient_cam_active   = snap->ambient_cam_active;
     dst->ambient_cam_illusion = snap->ambient_cam_illusion;
     dst->ambient_d_az         = snap->ambient_d_az;
@@ -5311,7 +6141,18 @@ void anim__snapshot_restore(AnimScene *dst, const AnimScene *snap)
     dst->light_count        = snap->light_count;
     dst->ambient_color      = snap->ambient_color;
     dst->ambient_intensity  = snap->ambient_intensity;
-    dst->fog                = snap->fog;
+    dst->fog                  = snap->fog;
+    dst->bg_shader_mode       = snap->bg_shader_mode;
+    dst->bg_shader_scale      = snap->bg_shader_scale;
+    dst->bg_shader_intensity  = snap->bg_shader_intensity;
+    dst->spotlight_enable     = snap->spotlight_enable;
+    dst->spotlight_magnify    = snap->spotlight_magnify;
+    dst->spotlight_center     = snap->spotlight_center;
+    dst->spotlight_radius     = snap->spotlight_radius;
+    dst->spotlight_dim_or_mag = snap->spotlight_dim_or_mag;
+    dst->clip_plane_enabled   = snap->clip_plane_enabled;
+    dst->clip_plane_normal    = snap->clip_plane_normal;
+    dst->clip_plane_offset    = snap->clip_plane_offset;
     dst->saved_camera       = snap->saved_camera;
     dst->has_saved_camera   = snap->has_saved_camera;
     dst->sim_time           = snap->sim_time;

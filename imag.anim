@@ -1,0 +1,112 @@
+
+// i^i — a cinematic three-act visualization for mu_anim.
+// Requires the patched mu_anim build and Typst on PATH.
+// Landscape 16:9; export at 1920x1080 or 3840x2160.
+scene { bg: #050914 -> #0B1427, fps: 30, blur: 1, tonemap: agx }
+
+blue = #48C9FF
+yellow = #FFD45A
+mint = #64E5B1
+purple = #B7A3FF
+rose = #FF778B
+muted = #8D9DB5
+white = #F4F7FF
+
+// The values are genuine complex-exponential coordinates. The screen-space
+// circle has radius 1.35 and its center is (-3.2, -0.35).
+theta := 0
+progress := 0
+magnitude := exp(-PI * progress / 2)
+phase := theta * (1 - progress)
+px := -3.2 + 1.35 * magnitude * cos(phase)
+py := -0.35 + 1.35 * magnitude * sin(phase)
+
+// ----- ACT 1: a quarter turn -----
+eyebrow = text("COMPLEX NUMBERS   /   VISUALIZED", 0.18).pos(0, 3.58).fill(blue)
+title = text("WHEN ROTATION BECOMES A REAL NUMBER", 0.34).pos(0, 3.05).fill(white)
+top_rule = line((-6.2, 2.72), (6.2, 2.72)).stroke(#28445E, 1)
+plane = axes(x: -2..2:1, y: -2..2:1, size: (5.4, 5.4), ticks: false, grid: true).pos(-3.2, -0.35)
+ring = circle(1.35).pos(-3.2, -0.35).fill(#050914, 0).stroke(#8BAFCB, 2)
+origin = dot((-3.2, -0.35), 0.035).fill(white)
+label_one = tex(`1`, size: 0.28, backend: "typst").pos(-1.75, -0.66).color(muted)
+label_i = tex(`i`, size: 0.30, backend: "typst").pos(-3.48, 1.09).color(yellow)
+radius = arrow((-3.2, -0.35), (px, py)).stroke(yellow, 4).color(yellow)
+point = dot((px, py), 0.09).fill(yellow).glow(0.7)
+angle_arc = arc(0.42, 0, phase).shift((-3.2, -0.35)).stroke(yellow, 3)
+
+panel = round_rect(6.25, 4.50, 0.20).pos(2.65, -0.05).fill(#0D1A30, 0.72).stroke(#2B4860, 1)
+section = text("01  /  THE QUARTER TURN", 0.20).pos(2.65, 1.77).fill(blue)
+rule = line((0.08, 1.50), (5.22, 1.50)).stroke(#28445E, 1)
+turn_math = tex(`e^(i pi/2) = i`, size: 0.74, backend: "typst").pos(2.65, 0.88).color(yellow)
+turn_caption = text("A quarter turn on the unit circle", 0.24).pos(2.65, 0.08).fill(white)
+turn_note = text("The magnitude stays equal to 1", 0.20).pos(2.65, -0.39).fill(muted)
+
+play(0.9s) { fade_in(eyebrow); write(title); create(top_rule) }
+play(1.2s) { create(plane); create(ring); fade_in(origin); fade_in(label_one); fade_in(label_i) }
+play(0.8s) { fade_in(panel); fade_in(section); create(rule); write(turn_math); fade_in(turn_caption); fade_in(turn_note) }
+show(radius, point, angle_arc)
+play(3s, rate: smooth) { theta -> PI / 2 }
+~0.6
+
+// ----- ACT 2: multiply the principal logarithm by i -----
+section2 = text("02  /  MULTIPLY BY i", 0.20).pos(2.65, 1.77).fill(mint)
+math_a = tex(`i^i = (e^(i pi/2))^i`, size: 0.50, backend: "typst").pos(2.65, 1.03).color(white)
+math_b = tex(`= e^(i dot i pi/2)`, size: 0.49, backend: "typst").pos(2.65, 0.36).color(white)
+math_c = tex(`= e^(-pi/2)`, size: 0.62, backend: "typst").pos(2.65, -0.38).color(mint)
+identity = tex(`i dot i = -1`, size: 0.30, backend: "typst").pos(2.65, -1.12).color(rose)
+spiral_note = text("Rotation becomes exponential decay", 0.19).pos(2.65, -1.75).fill(muted)
+trail = traced_path(point, rose, 3, 1000)
+
+play(0.8s) { fade_out(section); fade_out(turn_math); fade_out(turn_caption); fade_out(turn_note); fade_in(section2); write(math_a) }
+play(0.7s) { write(math_b); fade_in(identity) }
+play(0.7s) { write(math_c); fade_in(spiral_note) }
+// During this interpolation: z(s) = exp(-pi*s/2) * exp(i*pi*(1-s)/2).
+// This continuously connects i to the principal real value exp(-pi/2).
+show(trail)
+play(5s, rate: linear) { progress -> 1 }
+~0.8
+
+// ----- ACT 3: all branches on a logarithmic axis -----
+play(1s) {
+    fade_out(plane); fade_out(ring); fade_out(origin); fade_out(label_one); fade_out(label_i)
+    fade_out(radius); fade_out(point); fade_out(angle_arc); fade_out(trail)
+    fade_out(panel); fade_out(section2); fade_out(rule); fade_out(math_a); fade_out(math_b)
+    fade_out(math_c); fade_out(identity); fade_out(spiral_note)
+}
+
+heading = text("ONE INPUT. INFINITELY MANY VALUES.", 0.34).pos(0, 2.15).fill(white)
+branches_math = tex(`i = e^(i(pi/2 + 2 pi k)), quad k in ZZ`, size: 0.43, backend: "typst").pos(0, 1.48).color(yellow)
+axis_hint = text("LOGARITHMIC AXIS  /  u = ln(x)", 0.18).pos(0, 0.45).fill(muted)
+axis = number_line(-9, 6, 3, 11, true).pos(0, -0.30).stroke(#667F96, 2)
+axis_zero = text("ln(x) = 0", 0.17).pos(1.10, -0.62).fill(muted)
+// u = ln(x) = -pi/2 - 2*pi*k, mapped from [-9,6] onto 11 units.
+u1 = -5 * PI / 2
+u0 = -PI / 2
+um1 = 3 * PI / 2
+x1 = -5.5 + (u1 + 9) * 11 / 15
+x0 = -5.5 + (u0 + 9) * 11 / 15
+xm1 = -5.5 + (um1 + 9) * 11 / 15
+
+m1 = dot((x1, -0.30), 0.12).fill(blue).glow(0.7)
+m0 = dot((x0, -0.30), 0.12).fill(mint).glow(0.7)
+mm1 = dot((xm1, -0.30), 0.12).fill(purple).glow(0.7)
+lead1 = line((x1, -0.47), (x1, -0.87)).stroke(blue, 1)
+lead0 = line((x0, -0.47), (x0, -0.87)).stroke(mint, 1)
+leadm1 = line((xm1, -0.47), (xm1, -0.87)).stroke(purple, 1)
+label1 = tex(`k = 1`, size: 0.28, backend: "typst").pos(x1, -1.18).color(blue)
+label0 = tex(`k = 0`, size: 0.28, backend: "typst").pos(x0, -1.18).color(mint)
+labelm1 = tex(`k = -1`, size: 0.28, backend: "typst").pos(xm1, -1.18).color(purple)
+val1 = text("0.0003882", 0.25).pos(x1, -1.70).fill(white)
+val0 = text("0.2078796", 0.25).pos(x0, -1.70).fill(white)
+valm1 = text("111.3177785", 0.25).pos(xm1, -1.70).fill(white)
+principal = text("PRINCIPAL VALUE", 0.17).pos(x0, -2.10).fill(mint)
+result = tex(`i^i = e^(-pi/2 - 2 pi k), quad k in ZZ`, size: 0.48, backend: "typst").pos(0, -2.85).color(yellow)
+
+play(1s) { write(heading); write(branches_math) }
+play(0.8s) { create(axis); fade_in(axis_hint); fade_in(axis_zero) }
+// Present the principal value first; then show the other branches.
+play(0.8s) { grow(m0); create(lead0); write(label0); fade_in(val0); fade_in(principal) }
+play(0.8s) { grow(m1); create(lead1); write(label1); fade_in(val1) }
+play(0.8s) { grow(mm1); create(leadm1); write(labelm1); fade_in(valm1) }
+play(1s) { write(result) }
+~3

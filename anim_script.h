@@ -39,6 +39,25 @@ const char   *anim_script_error(const AnimScript *sc);
 AnimId        anim_script_get_mobject(const AnimScript *sc, const char *name);
 AnimTrackerId anim_script_get_tracker(const AnimScript *sc, const char *name);
 
+typedef struct AnimLintIssue {
+    const char *severity; /* "error" or "warn" */
+    const char *code;
+    int         line;
+    char        message[192];
+    char        fix[192];
+} AnimLintIssue;
+
+typedef struct AnimLintReport {
+    AnimLintIssue *issues;
+    uint32_t       count;
+    uint32_t       cap;
+    uint32_t       error_count;
+    uint32_t       warn_count;
+} AnimLintReport;
+
+bool anim_script_lint_file(const char *path, float margin, AnimLintReport *out_report);
+void anim_lint_report_free(AnimLintReport *report);
+
 #ifdef __cplusplus
 }
 #endif

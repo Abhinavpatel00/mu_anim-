@@ -1,41 +1,105 @@
+// ============================================================
+// UNIT CIRCLE -> SIMPLE HARMONIC MOTION
+// Cartesian coordinates, circular motion and sine projection
+// ============================================================
+
 scene {
-    bg: #000000 -> #030712,
+    bg: #030712 -> #050816,
     tonemap: aces,
     fps: 60,
     blur: 1
 }
 
-PI = 3.14159
-angle := 0.0       
-scale := 1.0       
-x := sin(angle)
-y := cos(angle)
-dot_on_circle = dot((tan(angle), tan(angle)), .1).fill(YELLOW).glow(64.0)
-trail = traced_path(dot_on_circle, YELLOW, 2.0, 120)
-radius_vec = arrow((0,0), (x, y)).color(RED).stroke(3).glow(0.3)
-ax = axes(x: -2..2:1, y: -2..2:1, size: (8, 8), ticks: true, grid: true).pos(0, 0)
-title = text("Unit Circle", 0.4).pos(0, 3.2).fill(WHITE).glow(0.2)
-angle_text = text("angle = ", 0.3).pos(-3, -2.5).fill(WHITE)
-angle_val = decimal(angle, 2).pos(-1.6, -2.5).fill(WHITE)
-play(1s) {
-    write(title)
-    create(ax)
-    grow(radius_vec)
-    grow(dot_on_circle)
-    fade_in(angle_text, angle_val)
+angle := 0.0
+
+grid = axes(
+    x: -7..7:0.5,
+    y: -3..3:0.5,
+    size: (14, 6),
+    ticks: true,
+    grid: true
+).pos(0, 0)
+
+circle = circle(1.0).stroke(2).color(#64748B).opacity(0.8)
+
+cx := cos(angle)
+cy := sin(angle)
+
+radius = arrow((0, 0), (cx, cy)).color(#F43F5E).stroke(3)
+
+moving_dot = dot((cx, cy), 0.075).fill(#FACC15).glow(24)
+
+circle_trail = traced_path(
+    moving_dot,
+    #FACC15,
+    2.5,
+    600
+)
+
+x_projection = line((cx, cy), (cx, 0)).color(#38BDF8).stroke(2).dash(0.08, 0.08)
+
+y_projection = line((cx, cy), (0, cy)).color(#A78BFA).stroke(2).dash(0.08, 0.08)
+
+x_dot = dot((cx, 0), 0.055).fill(#38BDF8)
+y_dot = dot((0, cy), 0.055).fill(#A78BFA)
+
+// Compress the horizontal angle scale so a full cycle fits the frame.
+wave_x := 2.0 + 0.7 * angle
+wave_y := sin(angle)
+
+wave_dot = dot((wave_x, wave_y), 0.07).fill(#38BDF8).glow(24)
+
+wave_trail = traced_path(
+    wave_dot,
+    #38BDF8,
+   2.5,
+    600
+)
+
+projection_link = line(
+    (cx, cy),
+    (wave_x, wave_y)
+).color(WHITE).opacity(0.25).stroke(1)
+
+heading = text("CIRCULAR MOTION → SIMPLE HARMONIC MOTION", 0.28).pos(0, 3.6).fill(WHITE)
+
+angle_label = text("θ", 0.3).pos(0.35, 0.3).fill(#FACC15)
+
+x_label = text("cos(θ)", 0.22).pos(1.0, -0.35).fill(#38BDF8)
+
+y_label = text("sin(θ)", 0.22).pos(-0.75, 1.15).fill(#A78BFA)
+
+formula = text("x = cos(θ)     y = sin(θ)", 0.28).pos(0, -2.6).fill(WHITE)
+
+play(2s, rate: smooth) {
+    write(heading)
+    create(grid)
+    create(circle)
+    fade_in(formula)
 }
-play(4s, rate: smooth) {
+
+play(2s, rate: smooth) {
+    grow(radius)
+    grow(moving_dot)
+    create(x_projection)
+    create(y_projection)
+    grow(x_dot)
+    grow(y_dot)
+    write(angle_label)
+}
+
+play(2s, rate: smooth) {
+    fade_in(wave_dot)
+    fade_in(projection_link)
+    write(x_label)
+    write(y_label)
+}
+show(circle_trail, wave_trail)
+play(5s, rate: linear) {
     angle -> 2 * PI
-    show(trail)
 }
 
-play(1s, rate: smooth) {
-    scale -> 2.0
-}
-
-// Reset
-play(1s, rate: smooth) {
-    scale -> 1.0
+play(2s, rate: smooth) {
     angle -> 0.0
 }
 

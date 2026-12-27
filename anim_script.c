@@ -318,10 +318,14 @@ typedef struct ReactBinding {
 
 /* ----------------------------------------------------------- Allocator Slab */
 
-typedef struct MemBlock {
-    void            *ptr;
-    struct MemBlock *next;
-} MemBlock;
+enum { SC_ARENA_CHUNK_SZ = 65536 };
+
+typedef struct MemChunk {
+    struct MemChunk *next;
+    size_t           cap;
+    size_t           used;
+    unsigned char    data[];
+} MemChunk;
 
 struct AnimScript {
     AnimScene      *scene;
@@ -351,7 +355,7 @@ struct AnimScript {
     uint32_t        component_depth;
 
     uint64_t        rng_state;
-    MemBlock       *mem_head;
+    MemChunk       *mem_head;
     uint32_t        reactive_eval_depth;
     uint32_t        function_call_depth;
     bool            has_error;
@@ -360,12 +364,27 @@ struct AnimScript {
 
 static void *sc_alloc(AnimScript *sc, size_t sz)
 {
-    void     *p = calloc(1, sz ? sz : 1u);
-    MemBlock *b = (MemBlock *)malloc(sizeof *b);
-    MU_ASSERT(p != NULL && b != NULL);
-    b->ptr       = p;
-    b->next      = sc->mem_head;
-    sc->mem_head = b;
+    size_t    need = sz ? sz : 1u;
+    size_t    aligned;
+    MemChunk *c = sc->mem_head;
+    void     *p;
+
+    need    = (need + 15u) & ~(size_t)15u;
+    aligned = c ? ((c->used + 15u) & ~(size_t)15u) : 0u;
+    if (!c || aligned > c->cap || need > c->cap - aligned)
+    {
+        size_t cap = need > (size_t)SC_ARENA_CHUNK_SZ ? need : (size_t)SC_ARENA_CHUNK_SZ;
+        c = (MemChunk *)malloc(sizeof *c + cap);
+        MU_ASSERT(c != NULL);
+        c->cap       = cap;
+        c->used      = 0u;
+        c->next      = sc->mem_head;
+        sc->mem_head = c;
+        aligned      = 0u;
+    }
+    p       = c->data + aligned;
+    c->used = aligned + need;
+    memset(p, 0, sz ? sz : 1u);
     return p;
 }
 
@@ -2769,6 +2788,162 @@ static bool arg_get(const char *const *arg_names, const Val *args, const Expr *c
     return false;
 }
 
+static AnimAnchor parse_anchor_val(AnimScript *sc, Val v, AnimAnchor def, int line)
+{
+    const char *s;
+    if (v.kind == VAL_NIL)
+        return def;
+    if (v.kind == VAL_STR)
+    {
+        s = v.u.str;
+        if (str_eq(s, "center") || str_eq(s, "c"))    return ANIM_ANCHOR_CENTER;
+        if (str_eq(s, "top") || str_eq(s, "t") || str_eq(s, "n"))    return ANIM_ANCHOR_TOP;
+        if (str_eq(s, "bottom") || str_eq(s, "b") || str_eq(s, "s")) return ANIM_ANCHOR_BOTTOM;
+        if (str_eq(s, "left") || str_eq(s, "l") || str_eq(s, "w"))   return ANIM_ANCHOR_LEFT;
+        if (str_eq(s, "right") || str_eq(s, "r") || str_eq(s, "e"))  return ANIM_ANCHOR_RIGHT;
+        if (str_eq(s, "tl") || str_eq(s, "ul") || str_eq(s, "nw"))   return ANIM_ANCHOR_TL;
+        if (str_eq(s, "tr") || str_eq(s, "ur") || str_eq(s, "ne"))   return ANIM_ANCHOR_TR;
+        if (str_eq(s, "bl") || str_eq(s, "dl") || str_eq(s, "sw"))   return ANIM_ANCHOR_BL;
+        if (str_eq(s, "br") || str_eq(s, "dr") || str_eq(s, "se"))   return ANIM_ANCHOR_BR;
+        sc_error(sc, line, "unknown anchor '%s' (expected center/top/bottom/left/right/tl/tr/bl/br)", s);
+        return def;
+    }
+    sc_error(sc, line, "anchor must be a string");
+    return def;
+}
+
+static AnimLayoutAlign parse_align_val(Val v, AnimLayoutAlign def)
+{
+    if (v.kind != VAL_STR) return def;
+    if (str_eq(v.u.str, "start") || str_eq(v.u.str, "top") || str_eq(v.u.str, "left"))   return ANIM_LAYOUT_ALIGN_START;
+    if (str_eq(v.u.str, "end") || str_eq(v.u.str, "bottom") || str_eq(v.u.str, "right")) return ANIM_LAYOUT_ALIGN_END;
+    if (str_eq(v.u.str, "stretch")) return ANIM_LAYOUT_ALIGN_STRETCH;
+    return ANIM_LAYOUT_ALIGN_CENTER;
+}
+
+static AnimJustify parse_justify_val(Val v, AnimJustify def)
+{
+    if (v.kind != VAL_STR) return def;
+    if (str_eq(v.u.str, "start") || str_eq(v.u.str, "left") || str_eq(v.u.str, "top"))    return ANIM_JUSTIFY_START;
+    if (str_eq(v.u.str, "end") || str_eq(v.u.str, "right") || str_eq(v.u.str, "bottom"))  return ANIM_JUSTIFY_END;
+    if (str_eq(v.u.str, "space_between") || str_eq(v.u.str, "between"))                   return ANIM_JUSTIFY_SPACE_BETWEEN;
+    if (str_eq(v.u.str, "space_evenly") || str_eq(v.u.str, "evenly"))                     return ANIM_JUSTIFY_SPACE_EVENLY;
+    return ANIM_JUSTIFY_CENTER;
+}
+
+static Val rect_to_bag(AnimScript *sc, AnimRect r)
+{
+    Val v;
+    const char **ks = (const char **)sc_alloc(sc, 7u * sizeof *ks);
+    Val         *vs = (Val *)sc_alloc(sc, 7u * sizeof *vs);
+    ks[0] = "x_min";  vs[0] = val_num((double)r.x_min);
+    ks[1] = "y_min";  vs[1] = val_num((double)r.y_min);
+    ks[2] = "x_max";  vs[2] = val_num((double)r.x_max);
+    ks[3] = "y_max";  vs[3] = val_num((double)r.y_max);
+    ks[4] = "width";  vs[4] = val_num((double)(r.x_max - r.x_min));
+    ks[5] = "height"; vs[5] = val_num((double)(r.y_max - r.y_min));
+    ks[6] = "center"; vs[6] = val_vec(ANIM_V3(0.5f * (r.x_min + r.x_max), 0.5f * (r.y_min + r.y_max), 0.0f));
+    memset(&v, 0, sizeof v);
+    v.kind        = VAL_BAG;
+    v.u.bag.keys  = ks;
+    v.u.bag.vals  = vs;
+    v.u.bag.count = 7u;
+    return v;
+}
+
+static bool parse_fit_rect(AnimScript *sc, AnimScene *s, Val v, float pad, AnimRect *out)
+{
+    if (v.kind == VAL_STR)
+    {
+        *out = anim_scene_region(s, v.u.str, pad);
+        return true;
+    }
+    if (v.kind == VAL_MOB)
+    {
+        AnimVec3 mn, mx;
+        anim_bbox_world(s, v.u.mob, &mn, &mx);
+        *out = (AnimRect){ mn.x, mn.y, mx.x, mx.y };
+        return true;
+    }
+    if (v.kind == VAL_BAG)
+    {
+        Val x0, y0, x1, y1;
+        if (bag_get(&v.u.bag, "x_min", &x0) && bag_get(&v.u.bag, "y_min", &y0) &&
+            bag_get(&v.u.bag, "x_max", &x1) && bag_get(&v.u.bag, "y_max", &y1))
+        {
+            *out = (AnimRect){ (float)as_num(sc, x0, -6.0), (float)as_num(sc, y0, -3.5),
+                               (float)as_num(sc, x1,  6.0), (float)as_num(sc, y1,  3.5) };
+            return true;
+        }
+    }
+    return false;
+}
+
+static AnimId *collect_layout_mobs(AnimScript *sc, const char *const *arg_names, const Val *args, uint32_t ac, uint32_t *out_n)
+{
+    uint32_t need = 0u, n = 0u, i, j;
+    AnimId  *buf;
+    for (i = 0u; i < ac; ++i)
+    {
+        if (arg_names && arg_names[i] && arg_names[i][0])
+            continue;
+        if (args[i].kind == VAL_MOB) need++;
+        else if (args[i].kind == VAL_LIST)
+            for (j = 0u; j < args[i].u.list.count; ++j)
+                if (args[i].u.list.items[j].kind == VAL_MOB) need++;
+    }
+    buf = (AnimId *)sc_alloc(sc, MU_MAX(need, 1u) * sizeof *buf);
+    for (i = 0u; i < ac; ++i)
+    {
+        if (arg_names && arg_names[i] && arg_names[i][0])
+            continue;
+        if (args[i].kind == VAL_MOB) buf[n++] = args[i].u.mob;
+        else if (args[i].kind == VAL_LIST)
+            for (j = 0u; j < args[i].u.list.count; ++j)
+                if (args[i].u.list.items[j].kind == VAL_MOB) buf[n++] = args[i].u.list.items[j].u.mob;
+    }
+    *out_n = n;
+    return buf;
+}
+
+static AnimLayoutOpts parse_layout_opts(AnimScript *sc, AnimScene *s, const char *const *arg_names,
+                                        const Val *args, const Expr *const *raw_args, uint32_t ac, float default_gap)
+{
+    AnimLayoutOpts opts;
+    Val            v;
+    memset(&opts, 0, sizeof opts);
+    opts.gap     = default_gap;
+    opts.align   = ANIM_LAYOUT_ALIGN_CENTER;
+    opts.justify = ANIM_JUSTIFY_CENTER;
+    if (arg_get(arg_names, args, raw_args, ac, 99u, "gap", &v, NULL))
+        opts.gap = (float)as_num(sc, v, default_gap);
+    if (arg_get(arg_names, args, raw_args, ac, 99u, "h_gap", &v, NULL))
+        opts.h_gap = (float)as_num(sc, v, opts.gap);
+    if (arg_get(arg_names, args, raw_args, ac, 99u, "v_gap", &v, NULL))
+        opts.v_gap = (float)as_num(sc, v, opts.gap);
+    if (arg_get(arg_names, args, raw_args, ac, 99u, "pad", &v, NULL))
+        opts.pad = (float)as_num(sc, v, 0.0);
+    if (arg_get(arg_names, args, raw_args, ac, 99u, "align", &v, NULL))
+        opts.align = parse_align_val(v, ANIM_LAYOUT_ALIGN_CENTER);
+    if (arg_get(arg_names, args, raw_args, ac, 99u, "justify", &v, NULL))
+        opts.justify = parse_justify_val(v, ANIM_JUSTIFY_CENTER);
+    if (arg_get(arg_names, args, raw_args, ac, 99u, "allow_upscale", &v, NULL))
+        opts.allow_upscale = as_bool(sc, v);
+    if (arg_get(arg_names, args, raw_args, ac, 99u, "fit", &v, NULL) && v.kind != VAL_NIL &&
+        !(v.kind == VAL_BOOL && !v.u.b))
+    {
+        float fmargin = (v.kind == VAL_STR) ? 0.4f : 0.0f;
+        if (v.kind == VAL_BOOL && v.u.b)
+        {
+            opts.fit_rect = anim_scene_frame_rect(s, 0.4f);
+            opts.has_fit  = true;
+        }
+        else if (parse_fit_rect(sc, s, v, fmargin, &opts.fit_rect))
+            opts.has_fit = true;
+    }
+    return opts;
+}
+
 static void push_play_spec_ex(AnimScript *sc, AnimSpec sp, const char *const *arg_names, const Val *args, uint32_t ac)
 {
     Val vr, vl;
@@ -5034,6 +5209,568 @@ static Val eval_builtin(AnimScript *sc, const char *name, const Expr *const *raw
     if (str_eq(name, "align_to") && ac >= 3) { anim_align_to(s, as_mob(args[0]), as_mob(args[1]), as_vec(sc, args[2], ANIM_LEFT)); return args[0]; }
     if (str_eq(name, "to_edge") && ac >= 2)  { anim_to_edge(s, as_mob(args[0]), as_vec(sc, args[1], ANIM_UP), ac >= 3 ? (float)as_num(sc, args[2], 0.4) : 0.4f); return args[0]; }
     if (str_eq(name, "to_corner") && ac >= 2){ anim_to_corner(s, as_mob(args[0]), as_vec(sc, args[1], ANIM_UL), ac >= 3 ? (float)as_num(sc, args[2], 0.4) : 0.4f); return args[0]; }
+    if (str_eq(name, "frame_bounds"))
+    {
+        Val vm;
+        float m = arg_get(arg_names, args, raw_args, ac, 0u, "margin", &vm, NULL) ? (float)as_num(sc, vm, 0.4) : 0.4f;
+        return rect_to_bag(sc, anim_scene_frame_rect(s, m));
+    }
+    if (str_eq(name, "region") && ac >= 1)
+    {
+        Val vr, vm;
+        const char *rn = arg_get(arg_names, args, raw_args, ac, 0u, "name", &vr, NULL) && vr.kind == VAL_STR ? vr.u.str : "frame";
+        float m = arg_get(arg_names, args, raw_args, ac, 1u, "margin", &vm, NULL) ? (float)as_num(sc, vm, 0.4) : 0.4f;
+        return rect_to_bag(sc, anim_scene_region(s, rn, m));
+    }
+    if (str_eq(name, "anchor") && ac >= 2)
+    {
+        Val va;
+        AnimAnchor a = arg_get(arg_names, args, raw_args, ac, 1u, "name", &va, NULL)
+            ? parse_anchor_val(sc, va, ANIM_ANCHOR_CENTER, line) : ANIM_ANCHOR_CENTER;
+        return val_vec(anim_anchor(s, as_mob(args[0]), a));
+    }
+    if ((str_eq(name, "place") || str_eq(name, "pin")) && ac >= 2)
+    {
+        AnimId id  = as_mob(args[0]);
+        AnimId ref = as_mob(args[1]);
+        Val vm, va, vo, vg, vl;
+        AnimAnchor my_a  = arg_get(arg_names, args, raw_args, ac, 2u, "my", &vm, NULL)
+            ? parse_anchor_val(sc, vm, ANIM_ANCHOR_CENTER, line) : ANIM_ANCHOR_CENTER;
+        AnimAnchor ref_a = arg_get(arg_names, args, raw_args, ac, 3u, "to", &va, NULL)
+            ? parse_anchor_val(sc, va, ANIM_ANCHOR_CENTER, line) : ANIM_ANCHOR_CENTER;
+        AnimVec3 off = arg_get(arg_names, args, raw_args, ac, 4u, "offset", &vo, NULL)
+            ? as_vec(sc, vo, ANIM_ORIGIN) : ANIM_ORIGIN;
+        bool is_live = str_eq(name, "pin");
+        if (arg_get(arg_names, args, raw_args, ac, 99u, "gap", &vg, NULL))
+        {
+            float g = (float)as_num(sc, vg, 0.0);
+            if (ref_a == ANIM_ANCHOR_TOP)         off.y += g;
+            else if (ref_a == ANIM_ANCHOR_BOTTOM) off.y -= g;
+            else if (ref_a == ANIM_ANCHOR_RIGHT)  off.x += g;
+            else if (ref_a == ANIM_ANCHOR_LEFT)   off.x -= g;
+        }
+        if (arg_get(arg_names, args, raw_args, ac, 99u, "live", &vl, NULL))
+            is_live = as_bool(sc, vl);
+        if (is_live) anim_pin_anchor(s, id, my_a, ref, ref_a, off);
+        else         anim_place_anchor(s, id, my_a, ref, ref_a, off);
+        return args[0];
+    }
+    if (str_eq(name, "in_frame") && ac >= 1)
+    {
+        AnimId id = as_mob(args[0]);
+        Val vp, vm;
+        AnimAnchor a = arg_get(arg_names, args, raw_args, ac, 1u, "pos", &vp, NULL)
+            ? parse_anchor_val(sc, vp, ANIM_ANCHOR_CENTER, line) : ANIM_ANCHOR_CENTER;
+        float m = arg_get(arg_names, args, raw_args, ac, 2u, "margin", &vm, NULL) ? (float)as_num(sc, vm, 0.4) : 0.4f;
+        AnimRect fr = anim_scene_frame_rect(s, m);
+        AnimVec3 my_pt = anim_anchor(s, id, a);
+        float tx = (a == ANIM_ANCHOR_LEFT || a == ANIM_ANCHOR_TL || a == ANIM_ANCHOR_BL) ? fr.x_min :
+                   (a == ANIM_ANCHOR_RIGHT || a == ANIM_ANCHOR_TR || a == ANIM_ANCHOR_BR) ? fr.x_max :
+                   0.5f * (fr.x_min + fr.x_max);
+        float ty = (a == ANIM_ANCHOR_BOTTOM || a == ANIM_ANCHOR_BL || a == ANIM_ANCHOR_BR) ? fr.y_min :
+                   (a == ANIM_ANCHOR_TOP || a == ANIM_ANCHOR_TL || a == ANIM_ANCHOR_TR) ? fr.y_max :
+                   0.5f * (fr.y_min + fr.y_max);
+        anim_shift(s, id, ANIM_V3(tx - my_pt.x, ty - my_pt.y, 0.0f));
+        return args[0];
+    }
+    if (str_eq(name, "fit_in") && ac >= 1)
+    {
+        AnimId id = as_mob(args[0]);
+        Val vt, vp, vu;
+        float pad = arg_get(arg_names, args, raw_args, ac, 2u, "pad", &vp, NULL) ? (float)as_num(sc, vp, 0.2) : 0.2f;
+        bool up   = arg_get(arg_names, args, raw_args, ac, 3u, "allow_upscale", &vu, NULL) ? as_bool(sc, vu) : false;
+        AnimRect r;
+        if (arg_get(arg_names, args, raw_args, ac, 1u, "target", &vt, NULL) && vt.kind != VAL_NIL)
+        {
+            if (parse_fit_rect(sc, s, vt, pad, &r))
+                anim_fit_in_rect(s, id, r, (vt.kind == VAL_STR) ? 0.0f : pad, up);
+        }
+        else
+            anim_fit_in_frame(s, id, pad, up);
+        return args[0];
+    }
+    if (str_eq(name, "row") || str_eq(name, "col") || str_eq(name, "stack"))
+    {
+        uint32_t n = 0u;
+        AnimId  *ids = collect_layout_mobs(sc, arg_names, args, ac, &n);
+        AnimLayoutOpts opts = parse_layout_opts(sc, s, arg_names, args, raw_args, ac, 0.25f);
+        if (str_eq(name, "row"))        anim_layout_row(s, ids, n, &opts);
+        else if (str_eq(name, "col"))   anim_layout_col(s, ids, n, &opts);
+        else                            anim_layout_stack(s, ids, n, &opts);
+        return val_mob(anim_group(s, ids, n));
+    }
+    if (str_eq(name, "grid"))
+    {
+        uint32_t n = 0u, rows = 0u, cols = 0u;
+        AnimId  *ids = collect_layout_mobs(sc, arg_names, args, ac, &n);
+        AnimLayoutOpts opts = parse_layout_opts(sc, s, arg_names, args, raw_args, ac, 0.25f);
+        Val vr, vc;
+        if (arg_get(arg_names, args, raw_args, ac, 99u, "rows", &vr, NULL)) rows = (uint32_t)MU_MAX(as_num(sc, vr, 0.0), 0.0);
+        if (arg_get(arg_names, args, raw_args, ac, 99u, "cols", &vc, NULL)) cols = (uint32_t)MU_MAX(as_num(sc, vc, 0.0), 0.0);
+        anim_layout_grid(s, ids, n, rows, cols, &opts);
+        return val_mob(anim_group(s, ids, n));
+    }
+    if (str_eq(name, "split") && ac >= 2)
+    {
+        AnimId a = as_mob(args[0]), b = as_mob(args[1]);
+        AnimId kids[2] = { a, b };
+        Val vr, vg, vv, vm;
+        float ratio = arg_get(arg_names, args, raw_args, ac, 2u, "ratio", &vr, NULL) ? (float)as_num(sc, vr, 0.5) : 0.5f;
+        float gap   = arg_get(arg_names, args, raw_args, ac, 3u, "gap", &vg, NULL) ? (float)as_num(sc, vg, 0.4) : 0.4f;
+        bool vert   = arg_get(arg_names, args, raw_args, ac, 4u, "vertical", &vv, NULL) ? as_bool(sc, vv) : false;
+        float marg  = arg_get(arg_names, args, raw_args, ac, 5u, "margin", &vm, NULL) ? (float)as_num(sc, vm, 0.4) : 0.4f;
+        anim_layout_split(s, a, b, ratio, gap, vert, marg);
+        return val_mob(anim_group(s, kids, 2u));
+    }
+    if (str_eq(name, "wrap_box") && ac >= 1)
+    {
+        AnimId target = as_mob(args[0]);
+        Val vp, vc, vf, vs, vw;
+        float pad  = arg_get(arg_names, args, raw_args, ac, 1u, "pad", &vp, NULL) ? (float)as_num(sc, vp, 0.2) : 0.2f;
+        float cr   = arg_get(arg_names, args, raw_args, ac, 2u, "corner", &vc, NULL) ? (float)as_num(sc, vc, 0.12) : 0.12f;
+        AnimColor fl = arg_get(arg_names, args, raw_args, ac, 3u, "fill", &vf, NULL) ? as_col(vf, anim_rgba(0.08f, 0.11f, 0.18f, 0.85f)) : anim_rgba(0.08f, 0.11f, 0.18f, 0.85f);
+        AnimColor st = arg_get(arg_names, args, raw_args, ac, 4u, "stroke", &vs, NULL) ? as_col(vs, ANIM_BLUE_C) : ANIM_BLUE_C;
+        float sw   = arg_get(arg_names, args, raw_args, ac, 5u, "stroke_width", &vw, NULL) ? (float)as_num(sc, vw, 2.0) : 2.0f;
+        return val_mob(anim_wrap_box(s, target, pad, cr, fl, st, sw));
+    }
+    if (str_eq(name, "line_between") && ac >= 2)
+    {
+        AnimId a = as_mob(args[0]), b = as_mob(args[1]);
+        Val vb, vl;
+        float buff = arg_get(arg_names, args, raw_args, ac, 2u, "buff", &vb, NULL) ? (float)as_num(sc, vb, 0.08) : 0.08f;
+        bool live  = arg_get(arg_names, args, raw_args, ac, 3u, "live", &vl, NULL) ? as_bool(sc, vl) : true;
+        return val_mob(anim_line_between(s, a, b, buff, live));
+    }
+    if (str_eq(name, "arrow_between") && ac >= 2)
+    {
+        AnimId a = as_mob(args[0]), b = as_mob(args[1]);
+        Val vb, vt, vw, vl;
+        float buff = arg_get(arg_names, args, raw_args, ac, 2u, "buff", &vb, NULL) ? (float)as_num(sc, vb, 0.12) : 0.12f;
+        float tip  = arg_get(arg_names, args, raw_args, ac, 3u, "tip", &vt, NULL) ? (float)as_num(sc, vt, 0.22) : 0.22f;
+        float tw   = arg_get(arg_names, args, raw_args, ac, 4u, "tip_width", &vw, NULL) ? (float)as_num(sc, vw, 0.0) : 0.0f;
+        bool live  = arg_get(arg_names, args, raw_args, ac, 5u, "live", &vl, NULL) ? as_bool(sc, vl) : true;
+        return val_mob(anim_arrow_between(s, a, b, buff, tip, tw, live));
+    }
+    if (str_eq(name, "callout_on") && ac >= 2)
+    {
+        AnimId target = as_mob(args[0]);
+        Val vl, vs, vd, va, vlive;
+        const char *label = arg_get(arg_names, args, raw_args, ac, 1u, "label", &vl, NULL) && vl.kind == VAL_STR ? vl.u.str : "note";
+        AnimAnchor side = arg_get(arg_names, args, raw_args, ac, 2u, "side", &vs, NULL)
+            ? parse_anchor_val(sc, vs, ANIM_ANCHOR_TR, line) : ANIM_ANCHOR_TR;
+        float dist = arg_get(arg_names, args, raw_args, ac, 3u, "dist", &vd, NULL) ? (float)as_num(sc, vd, 0.8) : 0.8f;
+        AnimColor acc = arg_get(arg_names, args, raw_args, ac, 4u, "accent", &va, NULL) ? as_col(va, ANIM_YELLOW) : ANIM_YELLOW;
+        bool live = arg_get(arg_names, args, raw_args, ac, 5u, "live", &vlive, NULL) ? as_bool(sc, vlive) : true;
+        return val_mob(anim_callout_on(s, target, side, dist, label, NULL, acc, live));
+    }
+    if (str_eq(name, "camera_follow") && ac >= 1)
+    {
+        Val vz, vs;
+        float zoom   = arg_get(arg_names, args, raw_args, ac, 1u, "zoom", &vz, NULL) ? (float)as_num(sc, vz, 1.0) : 1.0f;
+        float smooth = arg_get(arg_names, args, raw_args, ac, 2u, "smooth", &vs, NULL) ? (float)as_num(sc, vs, 0.15) : 0.15f;
+        anim_scene_camera_follow(s, as_mob(args[0]), zoom, smooth);
+        return args[0];
+    }
+    if (str_eq(name, "camera_stop_follow"))
+    {
+        anim_scene_camera_stop_follow(s);
+        return val_nil();
+    }
+    if (str_eq(name, "camera_shot") && ac >= 1 && args[0].kind == VAL_STR)
+    {
+        Val vt, vp;
+        float pad = arg_get(arg_names, args, raw_args, ac, 2u, "pad", &vp, NULL) ? (float)as_num(sc, vp, 0.4) : 0.4f;
+        AnimCamera cam = anim_scene_camera(s);
+        if (arg_get(arg_names, args, raw_args, ac, 1u, "target", &vt, NULL))
+        {
+            if (vt.kind == VAL_MOB)
+                cam = anim_camera_frame_mob(s, vt.u.mob, pad, anim_scene_aspect(s));
+            else if (vt.kind == VAL_LIST)
+            {
+                AnimId *ids = (AnimId *)sc_alloc(sc, MU_MAX(vt.u.list.count, 1u) * sizeof *ids);
+                uint32_t n = 0u, i;
+                for (i = 0u; i < vt.u.list.count; ++i)
+                    if (vt.u.list.items[i].kind == VAL_MOB) ids[n++] = vt.u.list.items[i].u.mob;
+                cam = anim_camera_frame_mobs(s, ids, n, pad, anim_scene_aspect(s));
+            }
+            else if (vt.kind == VAL_BAG)
+                cam = bag_to_camera(sc, vt, cam);
+        }
+        anim_scene_save_shot(s, args[0].u.str, cam);
+        return val_nil();
+    }
+    if ((str_eq(name, "load_cues") || str_eq(name, "detect_beats")) && ac >= 1 && args[0].kind == VAL_STR)
+    {
+        AnimCueSheet cs;
+        bool ok = false;
+        Val  *items;
+        Val   out;
+        uint32_t i;
+        memset(&cs, 0, sizeof cs);
+        if (str_eq(name, "detect_beats"))
+        {
+            Val vg, vt;
+            float mg  = arg_get(arg_names, args, raw_args, ac, 1u, "min_gap", &vg, NULL) ? (float)as_num(sc, vg, 0.25) : 0.25f;
+            float thr = arg_get(arg_names, args, raw_args, ac, 2u, "threshold", &vt, NULL) ? (float)as_num(sc, vt, 1.5) : 1.5f;
+            ok = anim_cues_detect_wav_beats(&cs, args[0].u.str, mg, thr);
+        }
+        else
+        {
+            const char *p = args[0].u.str;
+            size_t len = strlen(p);
+            if (len >= 4u && (strcmp(p + len - 4u, ".srt") == 0 || strcmp(p + len - 4u, ".vtt") == 0))
+                ok = anim_subtitles_load(&cs, p);
+            else
+                ok = anim_cues_load_json(&cs, p);
+        }
+        if (!ok)
+        {
+            sc_error(sc, line, "%s: failed to load '%s' (%s)", name, args[0].u.str, anim_last_error());
+            anim_cues_free(&cs);
+            return val_nil();
+        }
+        items = (Val *)sc_alloc(sc, MU_MAX(cs.count, 1u) * sizeof *items);
+        for (i = 0u; i < cs.count; ++i)
+        {
+            const char **ks = (const char **)sc_alloc(sc, 4u * sizeof *ks);
+            Val         *vs = (Val *)sc_alloc(sc, 4u * sizeof *vs);
+            ks[0] = "name"; vs[0] = val_str(sc_strdup_n(sc, cs.cues[i].name, strlen(cs.cues[i].name)));
+            ks[1] = "time"; vs[1] = val_num((double)cs.cues[i].time_sec);
+            ks[2] = "end";  vs[2] = val_num((double)cs.cues[i].end_sec);
+            ks[3] = "text"; vs[3] = val_str(sc_strdup_n(sc, cs.cues[i].text, strlen(cs.cues[i].text)));
+            memset(&items[i], 0, sizeof items[i]);
+            items[i].kind = VAL_BAG;
+            items[i].u.bag.keys  = ks;
+            items[i].u.bag.vals  = vs;
+            items[i].u.bag.count = 4u;
+        }
+        anim_cues_free(&cs);
+        memset(&out, 0, sizeof out);
+        out.kind = VAL_LIST;
+        out.u.list.items = items;
+        out.u.list.count = cs.count;
+        return out;
+    }
+    if ((str_eq(name, "cue_time") || str_eq(name, "snap_time") ||
+         str_eq(name, "write_srt") || str_eq(name, "write_vtt") ||
+         str_eq(name, "subtitles")) && ac >= 1 && args[0].kind == VAL_LIST)
+    {
+        AnimCueSheet cs;
+        uint32_t     i;
+        memset(&cs, 0, sizeof cs);
+        cs.count = args[0].u.list.count;
+        cs.cap   = MU_MAX(cs.count, 1u);
+        cs.cues  = (AnimCue *)calloc(cs.cap, sizeof *cs.cues);
+        for (i = 0u; i < cs.count; ++i)
+        {
+            Val e = args[0].u.list.items[i], f;
+            if (e.kind == VAL_NUM)
+            {
+                snprintf(cs.cues[i].name, sizeof cs.cues[i].name, "cue_%u", i);
+                cs.cues[i].time_sec = (float)e.u.num;
+                cs.cues[i].end_sec  = (float)e.u.num;
+            }
+            else if (e.kind == VAL_BAG)
+            {
+                if (bag_get(&e.u.bag, "name", &f) && f.kind == VAL_STR)
+                    snprintf(cs.cues[i].name, sizeof cs.cues[i].name, "%s", f.u.str);
+                if (bag_get(&e.u.bag, "time", &f)) cs.cues[i].time_sec = (float)as_num(sc, f, 0.0);
+                if (bag_get(&e.u.bag, "end", &f))  cs.cues[i].end_sec  = (float)as_num(sc, f, cs.cues[i].time_sec);
+                if (bag_get(&e.u.bag, "text", &f) && f.kind == VAL_STR)
+                    snprintf(cs.cues[i].text, sizeof cs.cues[i].text, "%s", f.u.str);
+            }
+        }
+        if (str_eq(name, "cue_time") && ac >= 2 && args[1].kind == VAL_STR)
+        {
+            float fb = ac >= 3 ? (float)as_num(sc, args[2], 0.0) : 0.0f;
+            float res = anim_cues_find(&cs, args[1].u.str, fb);
+            anim_cues_free(&cs);
+            return val_num((double)res);
+        }
+        if (str_eq(name, "snap_time") && ac >= 2)
+        {
+            float tol = ac >= 3 ? (float)as_num(sc, args[2], 0.15) : 0.15f;
+            float res = anim_cues_snap(&cs, (float)as_num(sc, args[1], 0.0), tol);
+            anim_cues_free(&cs);
+            return val_num((double)res);
+        }
+        if ((str_eq(name, "write_srt") || str_eq(name, "write_vtt")) && ac >= 2 && args[1].kind == VAL_STR)
+        {
+            bool ok = str_eq(name, "write_srt")
+                ? anim_subtitles_write_srt(&cs, args[1].u.str)
+                : anim_subtitles_write_vtt(&cs, args[1].u.str);
+            anim_cues_free(&cs);
+            return val_bool(ok);
+        }
+        if (str_eq(name, "subtitles"))
+        {
+            Val vh, vm;
+            float fh = arg_get(arg_names, args, raw_args, ac, 1u, "height", &vh, NULL) ? (float)as_num(sc, vh, 0.28) : 0.28f;
+            float bm = arg_get(arg_names, args, raw_args, ac, 2u, "margin", &vm, NULL) ? (float)as_num(sc, vm, 0.35) : 0.35f;
+            AnimId oid = anim_subtitle_overlay(s, &cs, NULL, fh, bm);
+            anim_cues_free(&cs);
+            return val_mob(oid);
+        }
+        anim_cues_free(&cs);
+        return val_nil();
+    }
+    if (str_eq(name, "code_diff") && ac >= 2 && args[0].kind == VAL_STR && args[1].kind == VAL_STR)
+    {
+        Val vs;
+        float fh = arg_get(arg_names, args, raw_args, ac, 2u, "size", &vs, NULL) ? (float)as_num(sc, vs, 0.24) : 0.24f;
+        return val_mob(anim_code_diff(s, NULL, args[0].u.str, args[1].u.str, fh));
+    }
+    if (str_eq(name, "code_highlight_token") && ac >= 4)
+    {
+        AnimColor c = ac >= 5 ? as_col(args[4], anim_rgba(1.0f, 0.85f, 0.2f, 0.35f)) : anim_rgba(1.0f, 0.85f, 0.2f, 0.35f);
+        return val_mob(anim_code_highlight_token(s, as_mob(args[0]),
+                                                 (uint32_t)MU_MAX(as_num(sc, args[1], 1.0), 1.0),
+                                                 (uint32_t)MU_MAX(as_num(sc, args[2], 0.0), 0.0),
+                                                 (uint32_t)MU_MAX(as_num(sc, args[3], 1.0), 1.0), c));
+    }
+    if (str_eq(name, "table_highlight") && ac >= 3)
+    {
+        AnimColor c = ac >= 4 ? as_col(args[3], ANIM_GOLD) : ANIM_GOLD;
+        return val_mob(anim_table_highlight_cell(s, as_mob(args[0]),
+                                                 (uint32_t)MU_MAX(as_num(sc, args[1], 0.0), 0.0),
+                                                 (uint32_t)MU_MAX(as_num(sc, args[2], 0.0), 0.0), c));
+    }
+    if (str_eq(name, "flowchart") && ac >= 1 && args[0].kind == VAL_LIST)
+    {
+        uint32_t      nc = args[0].u.list.count, ec = 0u, i;
+        AnimFlowNode *nodes = (AnimFlowNode *)sc_alloc(sc, MU_MAX(nc, 1u) * sizeof *nodes);
+        AnimFlowEdge *edges = NULL;
+        Val           ve, vh, vhg, vvg, vf;
+        bool          horiz;
+        float         hg, vg;
+        AnimId        id;
+
+        for (i = 0u; i < nc; ++i)
+        {
+            Val e = args[0].u.list.items[i], fv;
+            if (e.kind == VAL_STR)
+                nodes[i].label = e.u.str;
+            else if (e.kind == VAL_BAG)
+            {
+                if (bag_get(&e.u.bag, "label", &fv) && fv.kind == VAL_STR) nodes[i].label = fv.u.str;
+                if (bag_get(&e.u.bag, "fill", &fv))   nodes[i].fill   = as_col(fv, anim_rgba(0.10f, 0.14f, 0.22f, 0.94f));
+                if (bag_get(&e.u.bag, "stroke", &fv)) nodes[i].stroke = as_col(fv, ANIM_BLUE_C);
+            }
+        }
+        if (arg_get(arg_names, args, raw_args, ac, 1u, "edges", &ve, NULL) && ve.kind == VAL_LIST)
+        {
+            ec = ve.u.list.count;
+            edges = (AnimFlowEdge *)sc_alloc(sc, MU_MAX(ec, 1u) * sizeof *edges);
+            for (i = 0u; i < ec; ++i)
+            {
+                Val e = ve.u.list.items[i], fv;
+                if (e.kind == VAL_LIST && e.u.list.count >= 2u)
+                {
+                    edges[i].from = (uint32_t)MU_MAX(as_num(sc, e.u.list.items[0], 0.0), 0.0);
+                    edges[i].to   = (uint32_t)MU_MAX(as_num(sc, e.u.list.items[1], 0.0), 0.0);
+                    if (e.u.list.count >= 3u && e.u.list.items[2].kind == VAL_STR)
+                        edges[i].label = e.u.list.items[2].u.str;
+                }
+                else if (e.kind == VAL_BAG)
+                {
+                    if (bag_get(&e.u.bag, "from", &fv))  edges[i].from  = (uint32_t)MU_MAX(as_num(sc, fv, 0.0), 0.0);
+                    if (bag_get(&e.u.bag, "to", &fv))    edges[i].to    = (uint32_t)MU_MAX(as_num(sc, fv, 0.0), 0.0);
+                    if (bag_get(&e.u.bag, "label", &fv) && fv.kind == VAL_STR) edges[i].label = fv.u.str;
+                    if (bag_get(&e.u.bag, "color", &fv)) edges[i].color = as_col(fv, anim_rgba(0.65f, 0.72f, 0.82f, 1.0f));
+                }
+            }
+        }
+        horiz = arg_get(arg_names, args, raw_args, ac, 99u, "horizontal", &vh, NULL) ? as_bool(sc, vh) : false;
+        hg    = arg_get(arg_names, args, raw_args, ac, 99u, "h_gap", &vhg, NULL) ? (float)as_num(sc, vhg, 0.7) : 0.7f;
+        vg    = arg_get(arg_names, args, raw_args, ac, 99u, "v_gap", &vvg, NULL) ? (float)as_num(sc, vvg, 0.65) : 0.65f;
+        id    = anim_flowchart(s, nodes, nc, edges, ec, horiz, hg, vg, NULL);
+        if (arg_get(arg_names, args, raw_args, ac, 99u, "fit", &vf, NULL) && vf.kind != VAL_NIL)
+        {
+            AnimRect fr;
+            if (parse_fit_rect(sc, s, vf, vf.kind == VAL_STR ? 0.4f : 0.0f, &fr))
+                anim_fit_in_rect(s, id, fr, 0.0f, false);
+        }
+        return val_mob(id);
+    }
+    if (str_eq(name, "sequence_diagram") && ac >= 1 && args[0].kind == VAL_LIST)
+    {
+        uint32_t       pc = args[0].u.list.count, mc = 0u, i;
+        const char   **parts = (const char **)sc_alloc(sc, MU_MAX(pc, 1u) * sizeof *parts);
+        AnimSeqMessage *msgs = NULL;
+        Val            vm, vh, vf;
+        float          h;
+        AnimId         id;
+        for (i = 0u; i < pc; ++i)
+            parts[i] = args[0].u.list.items[i].kind == VAL_STR ? args[0].u.list.items[i].u.str : "P";
+        if (arg_get(arg_names, args, raw_args, ac, 1u, "messages", &vm, NULL) && vm.kind == VAL_LIST)
+        {
+            mc = vm.u.list.count;
+            msgs = (AnimSeqMessage *)sc_alloc(sc, MU_MAX(mc, 1u) * sizeof *msgs);
+            for (i = 0u; i < mc; ++i)
+            {
+                Val e = vm.u.list.items[i], fv;
+                if (e.kind == VAL_BAG)
+                {
+                    if (bag_get(&e.u.bag, "from", &fv))  msgs[i].from  = (uint32_t)MU_MAX(as_num(sc, fv, 0.0), 0.0);
+                    if (bag_get(&e.u.bag, "to", &fv))    msgs[i].to    = (uint32_t)MU_MAX(as_num(sc, fv, 0.0), 0.0);
+                    if (bag_get(&e.u.bag, "label", &fv) && fv.kind == VAL_STR) msgs[i].label = fv.u.str;
+                    if (bag_get(&e.u.bag, "color", &fv)) msgs[i].color = as_col(fv, ANIM_YELLOW);
+                }
+            }
+        }
+        h  = arg_get(arg_names, args, raw_args, ac, 99u, "height", &vh, NULL) ? (float)as_num(sc, vh, 4.2) : 4.2f;
+        id = anim_sequence_diagram(s, parts, pc, msgs, mc, h, NULL);
+        if (arg_get(arg_names, args, raw_args, ac, 99u, "fit", &vf, NULL) && vf.kind != VAL_NIL)
+        {
+            AnimRect fr;
+            if (parse_fit_rect(sc, s, vf, vf.kind == VAL_STR ? 0.4f : 0.0f, &fr))
+                anim_fit_in_rect(s, id, fr, 0.0f, false);
+        }
+        return val_mob(id);
+    }
+    if (str_eq(name, "timeline_axis") && ac >= 1 && args[0].kind == VAL_LIST)
+    {
+        uint32_t           ec = args[0].u.list.count, i;
+        AnimTimelineEvent *ev = (AnimTimelineEvent *)sc_alloc(sc, MU_MAX(ec, 1u) * sizeof *ev);
+        Val                vw, va, vf;
+        float              w;
+        AnimColor          acc;
+        AnimId             id;
+        for (i = 0u; i < ec; ++i)
+        {
+            Val e = args[0].u.list.items[i], fv;
+            if (e.kind == VAL_BAG)
+            {
+                if (bag_get(&e.u.bag, "date", &fv) && fv.kind == VAL_STR)  ev[i].date_label = fv.u.str;
+                if (bag_get(&e.u.bag, "title", &fv) && fv.kind == VAL_STR) ev[i].title = fv.u.str;
+                if (bag_get(&e.u.bag, "color", &fv)) ev[i].color = as_col(fv, ANIM_TEAL);
+            }
+        }
+        w   = arg_get(arg_names, args, raw_args, ac, 99u, "width", &vw, NULL) ? (float)as_num(sc, vw, 10.0) : 10.0f;
+        acc = arg_get(arg_names, args, raw_args, ac, 99u, "accent", &va, NULL) ? as_col(va, ANIM_TEAL) : ANIM_TEAL;
+        id  = anim_timeline_axis(s, ev, ec, w, acc, NULL);
+        if (arg_get(arg_names, args, raw_args, ac, 99u, "fit", &vf, NULL) && vf.kind != VAL_NIL)
+        {
+            AnimRect fr;
+            if (parse_fit_rect(sc, s, vf, vf.kind == VAL_STR ? 0.4f : 0.0f, &fr))
+                anim_fit_in_rect(s, id, fr, 0.0f, false);
+        }
+        return val_mob(id);
+    }
+    if (str_eq(name, "bg_shader") && ac >= 1 && args[0].kind == VAL_STR)
+    {
+        AnimBgShaderMode bm = ANIM_BG_GRADIENT;
+        Val vi, vs;
+        float inten = arg_get(arg_names, args, raw_args, ac, 1u, "intensity", &vi, NULL) ? (float)as_num(sc, vi, 0.75) : 0.75f;
+        float scl   = arg_get(arg_names, args, raw_args, ac, 2u, "scale", &vs, NULL) ? (float)as_num(sc, vs, 1.0) : 1.0f;
+        if (str_eq(args[0].u.str, "aurora")) bm = ANIM_BG_AURORA;
+        else if (str_eq(args[0].u.str, "grid")) bm = ANIM_BG_GRID;
+        else if (str_eq(args[0].u.str, "nebula")) bm = ANIM_BG_NEBULA;
+        else if (str_eq(args[0].u.str, "stars")) bm = ANIM_BG_STARS;
+        anim_scene_set_bg_shader(s, bm, inten, scl);
+        return val_nil();
+    }
+    if (str_eq(name, "spotlight"))
+    {
+        Val vc, vr, vd, ve;
+        bool en = arg_get(arg_names, args, raw_args, ac, 99u, "enable", &ve, NULL) ? as_bool(sc, ve) : true;
+        AnimVec3 ctr = ANIM_ORIGIN;
+        float rad = arg_get(arg_names, args, raw_args, ac, 1u, "radius", &vr, NULL) ? (float)as_num(sc, vr, 1.6) : 1.6f;
+        float dim = arg_get(arg_names, args, raw_args, ac, 2u, "dim", &vd, NULL) ? (float)as_num(sc, vd, 0.78) : 0.78f;
+        if (arg_get(arg_names, args, raw_args, ac, 0u, "target", &vc, NULL))
+            ctr = (vc.kind == VAL_MOB) ? anim_center(s, vc.u.mob) : as_vec(sc, vc, ANIM_ORIGIN);
+        anim_scene_set_spotlight(s, en, ctr, rad, dim);
+        return val_nil();
+    }
+    if (str_eq(name, "lens_magnifier"))
+    {
+        Val vc, vr, vz, ve;
+        bool en = arg_get(arg_names, args, raw_args, ac, 99u, "enable", &ve, NULL) ? as_bool(sc, ve) : true;
+        AnimVec3 ctr = ANIM_ORIGIN;
+        float rad = arg_get(arg_names, args, raw_args, ac, 1u, "radius", &vr, NULL) ? (float)as_num(sc, vr, 1.2) : 1.2f;
+        float zm  = arg_get(arg_names, args, raw_args, ac, 2u, "zoom", &vz, NULL) ? (float)as_num(sc, vz, 2.0) : 2.0f;
+        if (arg_get(arg_names, args, raw_args, ac, 0u, "target", &vc, NULL))
+            ctr = (vc.kind == VAL_MOB) ? anim_center(s, vc.u.mob) : as_vec(sc, vc, ANIM_ORIGIN);
+        anim_scene_set_lens_magnifier(s, en, ctr, rad, zm);
+        return val_nil();
+    }
+    if (str_eq(name, "clip_plane"))
+    {
+        Val vn, vp, ve;
+        bool en = arg_get(arg_names, args, raw_args, ac, 99u, "enable", &ve, NULL) ? as_bool(sc, ve) : true;
+        AnimVec3 nrm = arg_get(arg_names, args, raw_args, ac, 0u, "normal", &vn, NULL) ? as_vec(sc, vn, ANIM_V3(0, 1, 0)) : ANIM_V3(0, 1, 0);
+        AnimVec3 pt  = arg_get(arg_names, args, raw_args, ac, 1u, "point", &vp, NULL) ? as_vec(sc, vp, ANIM_ORIGIN) : ANIM_ORIGIN;
+        anim_scene_set_clip_plane(s, en, nrm, pt);
+        return val_nil();
+    }
+    if (str_eq(name, "motion_trail") && ac >= 1)
+    {
+        Val vn, vd, vt;
+        uint32_t cnt = (uint32_t)MU_MAX(arg_get(arg_names, args, raw_args, ac, 1u, "count", &vn, NULL) ? as_num(sc, vn, 6.0) : 6.0, 1.0);
+        float dec = arg_get(arg_names, args, raw_args, ac, 2u, "decay", &vd, NULL) ? (float)as_num(sc, vd, 0.72) : 0.72f;
+        AnimColor tint = arg_get(arg_names, args, raw_args, ac, 3u, "tint", &vt, NULL) ? as_col(vt, anim_rgba(0, 0, 0, 0)) : anim_rgba(0, 0, 0, 0);
+        return val_mob(anim_motion_trail(s, as_mob(args[0]), cnt, dec, tint));
+    }
+    if (str_eq(name, "mask_shape") && ac >= 2)
+    {
+        Val vi;
+        bool inv = arg_get(arg_names, args, raw_args, ac, 2u, "invert", &vi, NULL) ? as_bool(sc, vi) : false;
+        return val_mob(anim_mask_shape(s, as_mob(args[0]), as_mob(args[1]), inv));
+    }
+    if (str_eq(name, "label3d") && ac >= 1 && args[0].kind == VAL_STR)
+    {
+        Val vp, vh, vc;
+        AnimVec3 pos = arg_get(arg_names, args, raw_args, ac, 1u, "pos", &vp, NULL) ? as_vec(sc, vp, ANIM_ORIGIN) : ANIM_ORIGIN;
+        float h = arg_get(arg_names, args, raw_args, ac, 2u, "size", &vh, NULL) ? (float)as_num(sc, vh, 0.30) : 0.30f;
+        AnimColor col = arg_get(arg_names, args, raw_args, ac, 3u, "color", &vc, NULL) ? as_col(vc, ANIM_WHITE) : ANIM_WHITE;
+        return val_mob(anim_label3d(s, args[0].u.str, NULL, pos, h, col));
+    }
+    if (str_eq(name, "bar_chart_race") && ac >= 1 && args[0].kind == VAL_STR)
+    {
+        AnimChartData cd;
+        Val vd, vb, vf;
+        float dur = arg_get(arg_names, args, raw_args, ac, 1u, "duration", &vd, NULL) ? (float)as_num(sc, vd, 6.0) : 6.0f;
+        uint32_t mb = (uint32_t)MU_MAX(arg_get(arg_names, args, raw_args, ac, 2u, "max_bars", &vb, NULL) ? as_num(sc, vb, 8.0) : 8.0, 1.0);
+        AnimRect r = anim_scene_frame_rect(s, 0.5f);
+        AnimId id;
+        if (arg_get(arg_names, args, raw_args, ac, 99u, "fit", &vf, NULL))
+            parse_fit_rect(sc, s, vf, vf.kind == VAL_STR ? 0.5f : 0.0f, &r);
+        if (!anim_chart_load_csv(&cd, args[0].u.str))
+        {
+            sc_error(sc, line, "bar_chart_race: failed to load '%s'", args[0].u.str);
+            return val_nil();
+        }
+        id = anim_bar_chart_race(s, &cd, NULL, r, mb, dur);
+        anim_chart_free(&cd);
+        return val_mob(id);
+    }
+    if (str_eq(name, "matrix_mul_viz") && ac >= 2 && args[0].kind == VAL_LIST && args[1].kind == VAL_LIST)
+    {
+        uint32_t ra = args[0].u.list.count;
+        uint32_t ca = (ra > 0u && args[0].u.list.items[0].kind == VAL_LIST) ? args[0].u.list.items[0].u.list.count : 0u;
+        uint32_t rb = args[1].u.list.count;
+        uint32_t cb = (rb > 0u && args[1].u.list.items[0].kind == VAL_LIST) ? args[1].u.list.items[0].u.list.count : 0u;
+        if (ra == 0u || ca == 0u || cb == 0u || ca != rb)
+        {
+            sc_error(sc, line, "matrix_mul_viz: incompatible dimensions (%ux%u * %ux%u)", ra, ca, rb, cb);
+            return val_nil();
+        }
+        {
+            float *A = (float *)sc_alloc(sc, (size_t)ra * ca * sizeof *A);
+            float *B = (float *)sc_alloc(sc, (size_t)rb * cb * sizeof *B);
+            uint32_t r, c;
+            Val vr, vc;
+            int hr = arg_get(arg_names, args, raw_args, ac, 2u, "hi_row", &vr, NULL) ? (int)as_num(sc, vr, -1.0) : -1;
+            int hc = arg_get(arg_names, args, raw_args, ac, 3u, "hi_col", &vc, NULL) ? (int)as_num(sc, vc, -1.0) : -1;
+            for (r = 0u; r < ra; ++r)
+                for (c = 0u; c < ca; ++c)
+                    A[r * ca + c] = (float)as_num(sc, args[0].u.list.items[r].u.list.items[c], 0.0);
+            for (r = 0u; r < rb; ++r)
+                for (c = 0u; c < cb; ++c)
+                    B[r * cb + c] = (float)as_num(sc, args[1].u.list.items[r].u.list.items[c], 0.0);
+            return val_mob(anim_matrix_mul_viz(s, A, B, ra, ca, cb, hr, hc, NULL));
+        }
+    }
     if (str_eq(name, "fill") && ac >= 2)
     {
         AnimColor c = as_col(args[1], ANIM_WHITE);
@@ -5388,8 +6125,36 @@ static Val eval_builtin(AnimScript *sc, const char *name, const Expr *const *raw
         if (str_eq(name, "camera_frame") && ac >= 1)
         {
             float pad = ac >= 2 ? (float)as_num(sc, args[1], 0.6) : 0.6f;
-            float asp = ac >= 3 ? (float)as_num(sc, args[2], 16.0 / 9.0) : (16.0f / 9.0f);
+            float asp = ac >= 3 ? (float)as_num(sc, args[2], anim_scene_aspect(s)) : anim_scene_aspect(s);
             push_play_spec_ex(sc, anim_anim_camera_frame(s, as_mob(args[0]), pad, asp), arg_names, args, ac);
+            return val_nil();
+        }
+        if (str_eq(name, "zoom_to") && ac >= 1)
+        {
+            Val vp;
+            float pad = arg_get(arg_names, args, raw_args, ac, 1u, "pad", &vp, NULL) ? (float)as_num(sc, vp, 0.35) : 0.35f;
+            push_play_spec_ex(sc, anim_anim_camera_zoom_to(s, as_mob(args[0]), pad), arg_names, args, ac);
+            return val_nil();
+        }
+        if (str_eq(name, "frame_all") && ac >= 1)
+        {
+            uint32_t n = 0u;
+            AnimId  *ids = collect_layout_mobs(sc, arg_names, args, ac, &n);
+            Val      vp;
+            float    pad = arg_get(arg_names, args, raw_args, ac, 99u, "pad", &vp, NULL) ? (float)as_num(sc, vp, 0.4) : 0.4f;
+            push_play_spec_ex(sc, anim_anim_camera_frame_all(s, ids, n, pad), arg_names, args, ac);
+            return val_nil();
+        }
+        if (str_eq(name, "pan_between") && ac >= 2)
+        {
+            Val vp;
+            float pad = arg_get(arg_names, args, raw_args, ac, 2u, "pad", &vp, NULL) ? (float)as_num(sc, vp, 0.4) : 0.4f;
+            push_play_spec_ex(sc, anim_anim_camera_pan_between(s, as_mob(args[0]), as_mob(args[1]), pad), arg_names, args, ac);
+            return val_nil();
+        }
+        if (str_eq(name, "to_shot") && ac >= 1 && args[0].kind == VAL_STR)
+        {
+            push_play_spec_ex(sc, anim_anim_camera_to_shot(s, args[0].u.str), arg_names, args, ac);
             return val_nil();
         }
         if (str_eq(name, "flip_3d") && ac >= 1)
@@ -5685,8 +6450,20 @@ static Val eval_expr(AnimScript *sc, const Expr *e)
         {
             Val         obj = eval_expr(sc, e->u.field.obj);
             const char *f   = e->u.field.field;
-            if (obj.kind == VAL_MOB && (str_eq(f, "pos") || str_eq(f, "center")))
-                return val_vec(anim_center(sc->scene, obj.u.mob));
+            if (obj.kind == VAL_MOB)
+            {
+                if (str_eq(f, "pos") || str_eq(f, "center")) return val_vec(anim_center(sc->scene, obj.u.mob));
+                if (str_eq(f, "top"))    return val_vec(anim_anchor(sc->scene, obj.u.mob, ANIM_ANCHOR_TOP));
+                if (str_eq(f, "bottom")) return val_vec(anim_anchor(sc->scene, obj.u.mob, ANIM_ANCHOR_BOTTOM));
+                if (str_eq(f, "left"))   return val_vec(anim_anchor(sc->scene, obj.u.mob, ANIM_ANCHOR_LEFT));
+                if (str_eq(f, "right"))  return val_vec(anim_anchor(sc->scene, obj.u.mob, ANIM_ANCHOR_RIGHT));
+                if (str_eq(f, "tl"))     return val_vec(anim_anchor(sc->scene, obj.u.mob, ANIM_ANCHOR_TL));
+                if (str_eq(f, "tr"))     return val_vec(anim_anchor(sc->scene, obj.u.mob, ANIM_ANCHOR_TR));
+                if (str_eq(f, "bl"))     return val_vec(anim_anchor(sc->scene, obj.u.mob, ANIM_ANCHOR_BL));
+                if (str_eq(f, "br"))     return val_vec(anim_anchor(sc->scene, obj.u.mob, ANIM_ANCHOR_BR));
+                if (str_eq(f, "width"))  return val_num((double)anim_width(sc->scene, obj.u.mob));
+                if (str_eq(f, "height")) return val_num((double)anim_height(sc->scene, obj.u.mob));
+            }
             if (obj.kind == VAL_VEC)
             {
                 if (str_eq(f, "x")) return val_num((double)obj.u.vec.x);
@@ -5796,8 +6573,19 @@ static void exec_scene_bag(AnimScript *sc, const BagField *fields, uint32_t coun
             else if (str_eq(k, "dof_aperture")) o->render.dof_aperture_px = (float)as_num(sc, v, 0.0);
             else if (str_eq(k, "dof_focus"))    o->render.dof_focus_dist = (float)as_num(sc, v, 8.0);
             else if (str_eq(k, "dof_range"))    o->render.dof_focus_range = (float)as_num(sc, v, 1.5);
-            else if (str_eq(k, "width"))      o->render.width = (uint32_t)MU_MAX(as_num(sc, v, 1280.0), 64.0);
-            else if (str_eq(k, "height"))      o->render.height = (uint32_t)MU_MAX(as_num(sc, v, 720.0), 64.0);
+            else if (str_eq(k, "width"))      { o->render.width = (uint32_t)MU_MAX(as_num(sc, v, 1280.0), 64.0); anim_scene_set_aspect(sc->scene, (float)o->render.width / (float)MU_MAX(o->render.height, 1u)); }
+            else if (str_eq(k, "height"))     { o->render.height = (uint32_t)MU_MAX(as_num(sc, v, 720.0), 64.0); anim_scene_set_aspect(sc->scene, (float)MU_MAX(o->render.width, 1u) / (float)o->render.height); }
+            else if (str_eq(k, "bg_shader") && v.kind == VAL_STR)
+            {
+                AnimBgShaderMode bm = ANIM_BG_GRADIENT;
+                if (str_eq(v.u.str, "aurora")) bm = ANIM_BG_AURORA;
+                else if (str_eq(v.u.str, "grid")) bm = ANIM_BG_GRID;
+                else if (str_eq(v.u.str, "nebula")) bm = ANIM_BG_NEBULA;
+                else if (str_eq(v.u.str, "stars")) bm = ANIM_BG_STARS;
+                anim_scene_set_bg_shader(sc->scene, bm, 0.75f, 1.0f);
+            }
+            else if (str_eq(k, "bg_intensity")) sc->scene->bg_shader_intensity = MU_CLAMP((float)as_num(sc, v, 0.75), 0.0f, 1.0f);
+            else if (str_eq(k, "bg_scale"))     sc->scene->bg_shader_scale = (float)MU_MAX(as_num(sc, v, 1.0), 0.1);
             else if (str_eq(k, "transparent")) o->render.transparent_bg = as_bool(sc, v);
             else if (str_eq(k, "tonemap"))
             {
@@ -6339,17 +7127,16 @@ AnimScript *anim_script_create(void)
 
 void anim_script_destroy(AnimScript *sc)
 {
-    MemBlock *b;
+    MemChunk *c;
     if (!sc)
         return;
     free(sc->toks);
-    b = sc->mem_head;
-    while (b)
+    c = sc->mem_head;
+    while (c)
     {
-        MemBlock *next = b->next;
-        free(b->ptr);
-        free(b);
-        b = next;
+        MemChunk *next = c->next;
+        free(c);
+        c = next;
     }
     free(sc);
 }
@@ -6451,4 +7238,146 @@ AnimTrackerId anim_script_get_tracker(const AnimScript *sc, const char *name)
         return ANIM_TRACKER_NIL;
     v = env_find(sc->global, name);
     return (v && v->val.kind == VAL_TRACKER) ? v->val.u.tracker : ANIM_TRACKER_NIL;
+}
+
+static void lint_push(AnimLintReport *r, const char *sev, const char *code, int line,
+                      const char *msg, const char *fix)
+{
+    if (r->count >= r->cap)
+    {
+        uint32_t       nc  = r->cap ? r->cap * 2u : 16u;
+        AnimLintIssue *arr = (AnimLintIssue *)realloc(r->issues, (size_t)nc * sizeof *arr);
+        if (!arr) return;
+        r->issues = arr;
+        r->cap    = nc;
+    }
+    {
+        AnimLintIssue *it = &r->issues[r->count++];
+        memset(it, 0, sizeof *it);
+        it->severity = sev;
+        it->code     = code;
+        it->line     = line;
+        snprintf(it->message, sizeof it->message, "%s", msg ? msg : "");
+        snprintf(it->fix, sizeof it->fix, "%s", fix ? fix : "");
+        if (strcmp(sev, "error") == 0) r->error_count++;
+        else r->warn_count++;
+    }
+}
+
+bool anim_script_lint_file(const char *path, float margin, AnimLintReport *out_report)
+{
+    AnimScene      *scene;
+    AnimTimeline   *tl;
+    AnimScript     *sc;
+    AnimScriptOpts  sopts;
+    AnimLayoutReport lrep;
+    float           dur;
+    uint32_t        i;
+    void           *src = NULL;
+    size_t          sz  = 0u;
+
+    if (!out_report)
+        return false;
+    memset(out_report, 0, sizeof *out_report);
+    if (!path || !mu_files_read_all(path, &src, &sz))
+    {
+        lint_push(out_report, "error", "IO001", 0, "cannot read script file", "Check file path and permissions");
+        return false;
+    }
+    /* Lightweight static text checks with actionable fix hints */
+    {
+        const char *p = (const char *)src;
+        int lno = 1;
+        while (*p)
+        {
+            const char *eol = strchr(p, '\n');
+            size_t len = eol ? (size_t)(eol - p) : strlen(p);
+            if (len > 0u)
+            {
+                if (strstr(p, "at:") && (eol == NULL || strstr(p, "at:") < eol) &&
+                    (strstr(p, ".pin(") || strstr(p, ".place(") || strstr(p, "pin(") || strstr(p, "place(")))
+                {
+                    lint_push(out_report, "error", "DSL001", lno,
+                              "'at' is a reserved keyword and cannot be used as a named argument",
+                              "Replace 'at:' with 'to:' in pin()/place()");
+                }
+                if (strstr(p, "system(") && (eol == NULL || strstr(p, "system(") < eol))
+                {
+                    lint_push(out_report, "warn", "SEC001", lno,
+                              "unknown builtin 'system' (no shell execution in .anim)",
+                              "Remove shell call; use native DSL builtins");
+                }
+            }
+            if (!eol) break;
+            p = eol + 1;
+            lno++;
+        }
+    }
+    free(src);
+
+    scene = anim_scene_create();
+    tl    = anim_timeline_create();
+    sc    = anim_script_create();
+    if (!anim_script_exec_file(sc, scene, tl, path, &sopts))
+    {
+        const char *err = anim_script_error(sc);
+        int         eline = 0;
+        const char *colon = strchr(err, ':');
+        if (colon) eline = atoi(colon + 1);
+        lint_push(out_report, "error", "EXEC001", eline, err, "Fix syntax/runtime error reported above");
+        anim_script_destroy(sc);
+        anim_timeline_destroy(tl);
+        anim_scene_destroy(scene);
+        return false;
+    }
+
+    dur = anim_timeline_duration(tl);
+    if (dur <= 1e-4f)
+        lint_push(out_report, "warn", "TL001", 0, "timeline duration is 0s (static scene)",
+                  "Add play(1s) { create(...) } to animate objects");
+
+    /* Check layout at start, mid, end */
+    {
+        uint32_t s_i;
+        uint32_t n_pts = dur > 1e-4f ? 3u : 1u;
+        for (s_i = 0u; s_i < n_pts; ++s_i)
+        {
+            float t = n_pts > 1u ? dur * ((float)s_i / (float)(n_pts - 1u)) : 0.0f;
+            anim_seek(tl, scene, t);
+            anim_layout_check(scene, margin, &lrep);
+            for (i = 0u; i < lrep.issue_count; ++i)
+            {
+                const AnimLayoutIssue *li = &lrep.issues[i];
+                char msg[192];
+                if (li->kind == ANIM_LAYOUT_OVERLAP)
+                {
+                    snprintf(msg, sizeof msg, "overlap at t=%.2fs between id=%u('%s') and id=%u('%s') by %.3f",
+                             (double)t, li->a.index, li->tag_a, li->b.index, li->tag_b, (double)li->amount);
+                    lint_push(out_report, "warn", "LAY001", 0, msg,
+                              "Use row()/col()/grid() or pin()/next_to() with gap >= 0.2");
+                }
+                else if (li->kind == ANIM_LAYOUT_OUT_OF_FRAME)
+                {
+                    snprintf(msg, sizeof msg, "out of frame at t=%.2fs: id=%u('%s') exceeds margin by %.3f",
+                             (double)t, li->a.index, li->tag_a, (double)li->amount);
+                    lint_push(out_report, "warn", "LAY002", 0, msg,
+                              "Call .fit_in(\"frame\") or reduce scale/spacing");
+                }
+            }
+            anim_layout_report_free(&lrep);
+        }
+    }
+
+    anim_script_destroy(sc);
+    anim_timeline_destroy(tl);
+    anim_scene_destroy(scene);
+    return out_report->error_count == 0u;
+}
+
+void anim_lint_report_free(AnimLintReport *report)
+{
+    if (!report)
+        return;
+    free(report->issues);
+    memset(report, 0, sizeof *report);
 }

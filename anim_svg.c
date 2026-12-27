@@ -14,22 +14,28 @@
 #include <hb.h> /* HarfBuzz: GPOS kerning, mark positioning, OpenType shaping */
 
 #include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 /* ----------------------------------------------------- font file slot cache */
 
 typedef struct CachedFont {
-    bool            loaded;
-    char            path[ANIM_PATH_LEN];
-    uint8_t        *data;
-    size_t          size;
-    stbtt_fontinfo  info;
-    hb_blob_t      *hb_blob; /* HarfBuzz view over `data` (same lifetime) */
-    hb_face_t      *hb_face;
-    hb_font_t      *hb_font;
+    struct CachedFont *next;
+    char               path[ANIM_PATH_LEN];
+    uint8_t           *data;
+    size_t             size;
+    stbtt_fontinfo     info;
+    hb_blob_t         *hb_blob; /* HarfBuzz view over `data` (same lifetime) */
+    hb_face_t         *hb_face;
+    hb_font_t         *hb_font;
 } CachedFont;
 
-static CachedFont g_font_cache[16];
+static pthread_mutex_t g_font_cache_mu   = PTHREAD_MUTEX_INITIALIZER;
+static CachedFont     *g_font_cache_head = NULL;
 
 static const char *default_font_path(void)
 {
@@ -51,52 +57,70 @@ static const char *default_font_path(void)
 
 static const CachedFont *load_cached_font_exact(const char *path)
 {
-    uint32_t i;
-    void    *bytes = NULL;
-    size_t   sz    = 0u;
+    CachedFont *cur;
+    CachedFont *cf;
+    void       *bytes = NULL;
+    size_t      sz    = 0u;
 
-    for (i = 0u; i < (uint32_t)MU_ARRAY_COUNT(g_font_cache); ++i)
+    pthread_mutex_lock(&g_font_cache_mu);
+    for (cur = g_font_cache_head; cur; cur = cur->next)
     {
-        if (g_font_cache[i].loaded && strcmp(g_font_cache[i].path, path) == 0)
-            return &g_font_cache[i];
+        if (strcmp(cur->path, path) == 0)
+        {
+            pthread_mutex_unlock(&g_font_cache_mu);
+            return cur;
+        }
     }
+    pthread_mutex_unlock(&g_font_cache_mu);
 
     if (!mu_files_read_all(path, &bytes, &sz))
         return NULL;
 
-    for (i = 0u; i < (uint32_t)MU_ARRAY_COUNT(g_font_cache); ++i)
+    cf = (CachedFont *)calloc(1, sizeof *cf);
+    if (!cf)
     {
-        if (!g_font_cache[i].loaded)
+        free(bytes);
+        return NULL;
+    }
+    cf->data = (uint8_t *)bytes;
+    cf->size = sz;
+    snprintf(cf->path, sizeof cf->path, "%s", path);
+    if (!stbtt_InitFont(&cf->info, cf->data,
+                        stbtt_GetFontOffsetForIndex(cf->data, 0)))
+    {
+        free(bytes);
+        free(cf);
+        return NULL;
+    }
+    cf->hb_blob = hb_blob_create((const char *)cf->data,
+                                 (unsigned int)cf->size,
+                                 HB_MEMORY_MODE_READONLY, NULL, NULL);
+    cf->hb_face = cf->hb_blob ? hb_face_create(cf->hb_blob, 0u) : NULL;
+    cf->hb_font = cf->hb_face ? hb_font_create(cf->hb_face) : NULL;
+    if (cf->hb_font)
+    {
+        int upem = (int)hb_face_get_upem(cf->hb_face);
+        hb_font_set_scale(cf->hb_font, upem, upem); /* positions in font units */
+    }
+
+    pthread_mutex_lock(&g_font_cache_mu);
+    for (cur = g_font_cache_head; cur; cur = cur->next)
+    {
+        if (strcmp(cur->path, path) == 0)
         {
-            g_font_cache[i].data = (uint8_t *)bytes;
-            g_font_cache[i].size = sz;
-            snprintf(g_font_cache[i].path, sizeof g_font_cache[i].path, "%s", path);
-            if (!stbtt_InitFont(&g_font_cache[i].info, g_font_cache[i].data,
-                                stbtt_GetFontOffsetForIndex(g_font_cache[i].data, 0)))
-            {
-                free(bytes);
-                return NULL;
-            }
-            g_font_cache[i].hb_blob = hb_blob_create((const char *)g_font_cache[i].data,
-                                                     (unsigned int)g_font_cache[i].size,
-                                                     HB_MEMORY_MODE_READONLY, NULL, NULL);
-            g_font_cache[i].hb_face = g_font_cache[i].hb_blob
-                                      ? hb_face_create(g_font_cache[i].hb_blob, 0u)
-                                      : NULL;
-            g_font_cache[i].hb_font = g_font_cache[i].hb_face
-                                      ? hb_font_create(g_font_cache[i].hb_face)
-                                      : NULL;
-            if (g_font_cache[i].hb_font)
-            {
-                int upem = (int)hb_face_get_upem(g_font_cache[i].hb_face);
-                hb_font_set_scale(g_font_cache[i].hb_font, upem, upem); /* positions in font units */
-            }
-            g_font_cache[i].loaded = true;
-            return &g_font_cache[i];
+            pthread_mutex_unlock(&g_font_cache_mu);
+            if (cf->hb_font) hb_font_destroy(cf->hb_font);
+            if (cf->hb_face) hb_face_destroy(cf->hb_face);
+            if (cf->hb_blob) hb_blob_destroy(cf->hb_blob);
+            free(cf->data);
+            free(cf);
+            return cur;
         }
     }
-    free(bytes);
-    return NULL;
+    cf->next          = g_font_cache_head;
+    g_font_cache_head = cf;
+    pthread_mutex_unlock(&g_font_cache_mu);
+    return cf;
 }
 
 static const CachedFont *load_cached_font(const char *font_path)
@@ -415,43 +439,75 @@ static bool markup_read_attr(const char *tag_s, size_t tag_len, const char *attr
     return false;
 }
 
-/* Growable byte buffer for style runs (shaped as one HarfBuzz buffer each). */
-static char *g_markup_run     = NULL;
-static size_t g_markup_run_cap = 0u;
+/* Local growable byte buffer for style runs (shaped as one HarfBuzz buffer each). */
+typedef struct MarkupRunBuf {
+    char   *data;
+    size_t  len;
+    size_t  cap;
+    char    inline_buf[512];
+} MarkupRunBuf;
 
-static void markup_run_push(size_t *run_len, const char *bytes, size_t len)
+static void markup_run_init(MarkupRunBuf *rb)
 {
-    size_t need = *run_len + len;
-    if (need > g_markup_run_cap)
+    rb->data = rb->inline_buf;
+    rb->len  = 0u;
+    rb->cap  = sizeof rb->inline_buf;
+}
+
+static void markup_run_free(MarkupRunBuf *rb)
+{
+    if (rb->data && rb->data != rb->inline_buf)
+        free(rb->data);
+    rb->data = rb->inline_buf;
+    rb->len  = 0u;
+    rb->cap  = sizeof rb->inline_buf;
+}
+
+static void markup_run_push(MarkupRunBuf *rb, const char *bytes, size_t len)
+{
+    size_t need = rb->len + len;
+    if (need > rb->cap)
     {
-        size_t cap    = g_markup_run_cap ? g_markup_run_cap : 256u;
-        char  *grown  = NULL;
+        size_t cap   = rb->cap ? rb->cap : 512u;
+        char  *grown = NULL;
         while (cap < need)
             cap *= 2u;
-        grown = (char *)realloc(g_markup_run, cap);
+        if (rb->data == rb->inline_buf)
+        {
+            grown = (char *)malloc(cap);
+            if (grown && rb->len > 0u)
+                memcpy(grown, rb->inline_buf, rb->len);
+        }
+        else
+        {
+            grown = (char *)realloc(rb->data, cap);
+        }
         if (!grown)
-            return; /* OOM: drop the tail rather than crash */
-        g_markup_run     = grown;
-        g_markup_run_cap = cap;
+        {
+            anim__set_error("anim_markup: out of memory growing text run buffer");
+            return;
+        }
+        rb->data = grown;
+        rb->cap  = cap;
     }
-    memcpy(g_markup_run + *run_len, bytes, len);
-    *run_len += len;
+    memcpy(rb->data + rb->len, bytes, len);
+    rb->len += len;
 }
 
 /* Shape+emit the accumulated run under the current style, then reset it. */
 static void markup_flush(AnimScene *s, AnimId grp, const CachedFont *cf,
-                         size_t *run_len, float *pen_x, float base_y,
+                         MarkupRunBuf *rb, float *pen_x, float base_y,
                          const MarkupStyle *st, float base_scale)
 {
     float scale, slant, sw;
-    if (*run_len == 0u)
+    if (rb->len == 0u)
         return;
     scale = base_scale * st->size_mul;
     slant = st->italic ? 0.22f : 0.0f;
     sw    = st->bold ? 1.4f : 0.35f;
-    *pen_x = emit_shaped_run(s, grp, cf, g_markup_run, *run_len,
+    *pen_x = emit_shaped_run(s, grp, cf, rb->data, rb->len,
                              *pen_x, base_y, scale, slant, st->color, sw, st->tag);
-    *run_len = 0u;
+    rb->len = 0u;
 }
 
 AnimId anim_markup(AnimScene *s, const char *font_path, const char *markup_utf8, float world_height)
@@ -466,11 +522,12 @@ AnimId anim_markup(AnimScene *s, const char *font_path, const char *markup_utf8,
     const char       *p     = markup_utf8 ? markup_utf8 : "";
     MarkupStyle       stk[16];
     int               sp    = 0;
-    size_t            run_len = 0u;
+    MarkupRunBuf      run;
 
     if (!cf || !ANIM_ID_VALID(grp))
         return grp;
 
+    markup_run_init(&run);
     stbtt_GetFontVMetrics(&cf->info, &ascent, &descent, &line_gap);
     base_scale = wh / (float)MU_MAX(ascent - descent, 1);
 
@@ -489,7 +546,7 @@ AnimId anim_markup(AnimScene *s, const char *font_path, const char *markup_utf8,
                 size_t      tlen = (size_t)(gt - ts);
                 bool        is_close = (tlen > 0u && ts[0] == '/');
                 /* flush pending text under the style that was active before the tag */
-                markup_flush(s, grp, cf, &run_len, &pen_x,
+                markup_flush(s, grp, cf, &run, &pen_x,
                              pen_y + stk[sp].y_shift, &stk[sp], base_scale);
                 if (is_close)
                 {
@@ -570,7 +627,7 @@ AnimId anim_markup(AnimScene *s, const char *font_path, const char *markup_utf8,
             if (cp != 0u)
             {
                 char eb = (char)cp; /* all supported entities are ASCII */
-                markup_run_push(&run_len, &eb, 1u);
+                markup_run_push(&run, &eb, 1u);
                 continue;
             }
         }
@@ -581,18 +638,19 @@ AnimId anim_markup(AnimScene *s, const char *font_path, const char *markup_utf8,
 
             if (cp == '\n')
             {
-                markup_flush(s, grp, cf, &run_len, &pen_x,
+                markup_flush(s, grp, cf, &run, &pen_x,
                              pen_y + stk[sp].y_shift, &stk[sp], base_scale);
                 pen_x = 0.0f;
                 pen_y -= (float)(ascent - descent + line_gap) * base_scale * 1.25f;
                 continue;
             }
-            markup_run_push(&run_len, cs, (size_t)(p - cs));
+            markup_run_push(&run, cs, (size_t)(p - cs));
         }
     }
 
-    markup_flush(s, grp, cf, &run_len, &pen_x,
+    markup_flush(s, grp, cf, &run, &pen_x,
                  pen_y + stk[sp].y_shift, &stk[sp], base_scale);
+    markup_run_free(&run);
 
     anim_move_to(s, grp, ANIM_ORIGIN);
     return grp;
@@ -701,6 +759,8 @@ typedef struct SvgParser {
     SvgStyle   st_stack[SVG_MAX_STACK];
     uint32_t   depth;
     bool       in_defs;
+    bool       defs_overflow_err;
+    bool       stack_overflow_err;
     char       cur_symbol_id[64];
 } SvgParser;
 
@@ -1330,14 +1390,22 @@ static void parse_svg_defs(SvgParser *sp, const char *svg, size_t len)
                 continue;
             if (!extract_attr(lt, gt, "id", id_buf, sizeof id_buf) && sp->cur_symbol_id[0])
                 snprintf(id_buf, sizeof id_buf, "%.63s", sp->cur_symbol_id);
-            if (id_buf[0] && sp->def_count < SVG_MAX_DEFS)
+            if (id_buf[0])
             {
-                d_str = (char *)malloc(d_len + 1u);
-                memcpy(d_str, d_start, d_len);
-                d_str[d_len] = '\0';
-                snprintf(sp->defs[sp->def_count].id, sizeof sp->defs[sp->def_count].id, "%.63s", id_buf);
-                sp->defs[sp->def_count].d = d_str;
-                sp->def_count++;
+                if (sp->def_count < SVG_MAX_DEFS)
+                {
+                    d_str = (char *)malloc(d_len + 1u);
+                    memcpy(d_str, d_start, d_len);
+                    d_str[d_len] = '\0';
+                    snprintf(sp->defs[sp->def_count].id, sizeof sp->defs[sp->def_count].id, "%.63s", id_buf);
+                    sp->defs[sp->def_count].d = d_str;
+                    sp->def_count++;
+                }
+                else if (!sp->defs_overflow_err)
+                {
+                    sp->defs_overflow_err = true;
+                    anim__set_error("anim_svg: exceeded SVG_MAX_DEFS (%d); extra <defs> ignored", SVG_MAX_DEFS);
+                }
             }
         }
     }
@@ -1410,15 +1478,23 @@ static void parse_svg_internal(SvgParser *sp, const char *svg, size_t len)
 
         if (strcmp(tag, "g") == 0 || strcmp(tag, "svg") == 0)
         {
-            if (!self_close && sp->depth + 1u < SVG_MAX_STACK)
+            if (!self_close)
             {
-                SvgXform xf = sp->xf_stack[sp->depth];
-                SvgStyle st = parse_tag_style(sp->st_stack[sp->depth], lt, gt);
-                if (extract_attr(lt, gt, "transform", attr, sizeof attr))
-                    xf = xform_mul(xf, parse_transform_str(attr));
-                sp->depth++;
-                sp->xf_stack[sp->depth] = xf;
-                sp->st_stack[sp->depth] = st;
+                if (sp->depth + 1u < SVG_MAX_STACK)
+                {
+                    SvgXform xf = sp->xf_stack[sp->depth];
+                    SvgStyle st = parse_tag_style(sp->st_stack[sp->depth], lt, gt);
+                    if (extract_attr(lt, gt, "transform", attr, sizeof attr))
+                        xf = xform_mul(xf, parse_transform_str(attr));
+                    sp->depth++;
+                    sp->xf_stack[sp->depth] = xf;
+                    sp->st_stack[sp->depth] = st;
+                }
+                else if (!sp->stack_overflow_err)
+                {
+                    sp->stack_overflow_err = true;
+                    anim__set_error("anim_svg: exceeded SVG_MAX_STACK (%d); nested group transform/style skipped", SVG_MAX_STACK);
+                }
             }
             continue;
         }
@@ -1717,21 +1793,55 @@ static AnimTexBackend resolve_backend(AnimTexBackend b, const char *const *parts
     return ANIM_TEX_TYPST;
 }
 
+static int run_argv_quiet(char *const argv[])
+{
+    pid_t pid = fork();
+    int   status = 0;
+
+    if (pid < 0)
+        return -1;
+    if (pid == 0)
+    {
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0)
+        {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO)
+                close(devnull);
+        }
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    while (waitpid(pid, &status, 0) < 0)
+    {
+        if (errno != EINTR)
+            return -1;
+    }
+    return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
+}
+
 static bool compile_tex_to_svg(AnimTexBackend backend, const char *const *parts, const bool *tagged, uint32_t count,
                                char **out_svg, size_t *out_len)
 {
-    char     tmp_dir[256];
+    char     tmp_dir[] = "/tmp/mu_anim_tex_XXXXXX";
     char     src_path[320];
     char     dvi_path[320];
     char     svg_path[320];
-    char     cmd[2048];
+    char     aux_path[320];
+    char     log_path[320];
+    char     outdir_arg[320];
     FILE    *f;
     uint32_t i;
     uint32_t tag_idx = 1u;
     int      rc;
 
-    snprintf(tmp_dir, sizeof tmp_dir, "/tmp/mu_anim_tex_%lu", (unsigned long)(mu_clock_ns() & 0xffffffffull));
-    mu_files_mkdirs(tmp_dir);
+    if (!mkdtemp(tmp_dir))
+    {
+        anim__set_error("compile_tex_to_svg: mkdtemp failed");
+        return false;
+    }
     snprintf(svg_path, sizeof svg_path, "%s/out.svg", tmp_dir);
 
     if (backend == ANIM_TEX_TYPST)
@@ -1739,7 +1849,10 @@ static bool compile_tex_to_svg(AnimTexBackend backend, const char *const *parts,
         snprintf(src_path, sizeof src_path, "%s/in.typ", tmp_dir);
         f = fopen(src_path, "w");
         if (!f)
+        {
+            rmdir(tmp_dir);
             return false;
+        }
         fprintf(f, "#set page(width: auto, height: auto, margin: 2pt, fill: none)\n");
         fprintf(f, "#set text(size: 20pt, fill: white)\n$ ");
         for (i = 0u; i < count; ++i)
@@ -1756,16 +1869,27 @@ static bool compile_tex_to_svg(AnimTexBackend backend, const char *const *parts,
         }
         fprintf(f, "$\n");
         fclose(f);
-        snprintf(cmd, sizeof cmd, "typst compile --format svg \"%s\" \"%s\" >/dev/null 2>&1", src_path, svg_path);
-        rc = system(cmd);
+        {
+            char *typst_argv[] = {
+                (char *)"typst", (char *)"compile", (char *)"--format", (char *)"svg",
+                src_path, svg_path, NULL
+            };
+            rc = run_argv_quiet(typst_argv);
+        }
     }
     else
     {
         snprintf(src_path, sizeof src_path, "%s/in.tex", tmp_dir);
         snprintf(dvi_path, sizeof dvi_path, "%s/in.dvi", tmp_dir);
+        snprintf(aux_path, sizeof aux_path, "%s/in.aux", tmp_dir);
+        snprintf(log_path, sizeof log_path, "%s/in.log", tmp_dir);
+        snprintf(outdir_arg, sizeof outdir_arg, "-output-directory=%s", tmp_dir);
         f = fopen(src_path, "w");
         if (!f)
+        {
+            rmdir(tmp_dir);
             return false;
+        }
         fprintf(f, "\\documentclass[12pt]{article}\n\\pagestyle{empty}\n\\usepackage{amsmath,amssymb,color}\n\\begin{document}\n\\[\n");
         for (i = 0u; i < count; ++i)
         {
@@ -1781,11 +1905,25 @@ static bool compile_tex_to_svg(AnimTexBackend backend, const char *const *parts,
         }
         fprintf(f, "\n\\]\n\\end{document}\n");
         fclose(f);
-        snprintf(cmd, sizeof cmd,
-                 "latex -interaction=nonstopmode -halt-on-error -output-directory=\"%s\" \"%s\" >/dev/null 2>&1 && "
-                 "dvisvgm --no-fonts --exact-bbox \"%s\" -o \"%s\" >/dev/null 2>&1",
-                 tmp_dir, src_path, dvi_path, svg_path);
-        rc = system(cmd);
+        {
+            char *latex_argv[] = {
+                (char *)"latex", (char *)"-no-shell-escape",
+                (char *)"-interaction=nonstopmode", (char *)"-halt-on-error",
+                outdir_arg, src_path, NULL
+            };
+            rc = run_argv_quiet(latex_argv);
+        }
+        if (rc == 0)
+        {
+            char *dvi_argv[] = {
+                (char *)"dvisvgm", (char *)"--no-fonts", (char *)"--exact-bbox",
+                dvi_path, (char *)"-o", svg_path, NULL
+            };
+            rc = run_argv_quiet(dvi_argv);
+        }
+        unlink(dvi_path);
+        unlink(aux_path);
+        unlink(log_path);
     }
 
     if (rc == 0)
@@ -1798,8 +1936,9 @@ static bool compile_tex_to_svg(AnimTexBackend backend, const char *const *parts,
             *out_len = sz;
         }
     }
-    snprintf(cmd, sizeof cmd, "rm -rf \"%s\"", tmp_dir);
-    (void)system(cmd);
+    unlink(src_path);
+    unlink(svg_path);
+    rmdir(tmp_dir);
     return *out_svg != NULL;
 }
 

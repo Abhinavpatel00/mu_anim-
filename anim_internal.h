@@ -251,6 +251,16 @@ struct AnimScene {
     uint64_t      updater_seq;
 
     AnimCamera    camera;
+    float         aspect;
+    bool          cam_follow_active;
+    AnimId        cam_follow_target;
+    float         cam_follow_zoom;
+    float         cam_follow_smooth;
+    struct {
+        char       name[ANIM_TAG_LEN];
+        AnimCamera cam;
+    } shots[16];
+    uint32_t      shot_count;
     bool          ambient_cam_active;
     bool          ambient_cam_illusion;
     float         ambient_d_az;
@@ -276,6 +286,19 @@ struct AnimScene {
     AnimColor     ambient_color;
     float         ambient_intensity;
     AnimFogDesc   fog;
+
+    /* Batch 3: shader background, spotlight/lens, 3D clip plane */
+    uint8_t       bg_shader_mode;
+    float         bg_shader_scale;
+    float         bg_shader_intensity;
+    bool          spotlight_enable;
+    bool          spotlight_magnify;
+    AnimVec3      spotlight_center;
+    float         spotlight_radius;
+    float         spotlight_dim_or_mag;
+    bool          clip_plane_enabled;
+    AnimVec3      clip_plane_normal;
+    float         clip_plane_offset;
 
     AnimCamera    saved_camera;
     bool          has_saved_camera;

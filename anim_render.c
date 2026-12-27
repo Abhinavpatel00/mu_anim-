@@ -8,8 +8,11 @@
 #include "third_party/mugfx/desktop/platform.h"
 #include "third_party/mugfx/desktop/vk.h"
 #include <ctype.h>
+#include <errno.h>
 #include <signal.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "third_party/mugfx/desktop/external/glfw/deps/stb_image_write.h"
@@ -88,8 +91,9 @@ typedef struct GpuSceneLighting {
     float    ambient[4];
     float    fog_color[4];
     float    fog_params[4];
+    float    clip_plane[4];
 } GpuSceneLighting;
-_Static_assert(sizeof(GpuSceneLighting) == 176, "GpuSceneLighting ABI mismatch");
+_Static_assert(sizeof(GpuSceneLighting) == 192, "GpuSceneLighting ABI mismatch");
 
 PUSH(AnimPush,
     uint64_t bands_addr;
@@ -126,8 +130,9 @@ PUSH(PostPush,
     uint32_t linear_sampler;
     uint32_t depth_map;
     float    dof[4];
+    float    spotlight[4];
 );
-_Static_assert(sizeof(PostPush_data) == 112, "PostPush ABI mismatch");
+_Static_assert(sizeof(PostPush_data) == 128, "PostPush ABI mismatch");
 
 enum {
     BLOOM_LEVELS      = 4,
@@ -800,19 +805,26 @@ static void emit_bands_for_quads(const Quad2D *quads, uint32_t qcount, uint32_t 
             seg_cnt++;
         }
 
-        if (seg_cnt > 0u && *io_band_count < MAX_RENDER_BANDS)
+        if (seg_cnt > 0u)
         {
-            bx0 = MU_MAX(bx0, 0.0f);
-            bx1 = MU_MIN(bx1, vp_w);
-            if (bx1 > bx0)
+            if (*io_band_count < MAX_RENDER_BANDS)
             {
-                GpuAnimBand *gb = &bands[(*io_band_count)++];
-                gb->bounds[0] = bx0; gb->bounds[1] = by0;
-                gb->bounds[2] = bx1; gb->bounds[3] = by1;
-                gb->meta[0]   = seg_off;
-                gb->meta[1]   = seg_cnt;
-                gb->meta[2]   = shape_idx;
-                gb->meta[3]   = (is_stroke ? 1u : 0u) | (even_odd ? 2u : 0u);
+                bx0 = MU_MAX(bx0, 0.0f);
+                bx1 = MU_MIN(bx1, vp_w);
+                if (bx1 > bx0)
+                {
+                    GpuAnimBand *gb = &bands[(*io_band_count)++];
+                    gb->bounds[0] = bx0; gb->bounds[1] = by0;
+                    gb->bounds[2] = bx1; gb->bounds[3] = by1;
+                    gb->meta[0]   = seg_off;
+                    gb->meta[1]   = seg_cnt;
+                    gb->meta[2]   = shape_idx;
+                    gb->meta[3]   = (is_stroke ? 1u : 0u) | (even_odd ? 2u : 0u);
+                }
+            }
+            else
+            {
+                anim__set_error("anim_render: exceeded MAX_RENDER_BANDS (%u)", MAX_RENDER_BANDS);
             }
         }
     }
@@ -903,16 +915,13 @@ static void render_scene_camera_to_hdr(AnimRenderer *r, AnimScene *scene, const 
         hud_focus_ndc = MU_CLAMP(z_persp + (z_ortho - z_persp) * cam->ortho_blend, 0.0f, 1.0f);
     }
 
+    uint32_t       leaf_cap, surf_cap, shape_cap, grad_cap;
+    bool           shape_err = false, band_err = false, grad_err = false;
     mu_vm_arena_reset(&r->scratch);
-    leaves      = (VisibleLeaf *)mu_vm_arena_alloc(&r->scratch, MAX_RENDER_SHAPES * sizeof *leaves, 16);
-    surf_leaves = (VisibleLeaf *)mu_vm_arena_alloc(&r->scratch, 2048u * sizeof *surf_leaves, 16);
-    sort_keys   = (float *)mu_vm_arena_alloc(&r->scratch, MAX_RENDER_SHAPES * sizeof *sort_keys, 16);
-    sort_idx    = (uint32_t *)mu_vm_arena_alloc(&r->scratch, MAX_RENDER_SHAPES * sizeof *sort_idx, 16);
-    bands       = (GpuAnimBand *)mu_vm_arena_alloc(&r->scratch, MAX_RENDER_BANDS * sizeof *bands, 16);
-    bg_bands    = (GpuAnimBand *)mu_vm_arena_alloc(&r->scratch, MAX_RENDER_BANDS * sizeof *bg_bands, 16);
-    shapes      = (GpuAnimShape *)mu_vm_arena_alloc(&r->scratch, MAX_RENDER_SHAPES * sizeof *shapes, 16);
-    segs        = (GpuAnimQuadSeg *)mu_vm_arena_alloc(&r->scratch, MAX_RENDER_SEGS * sizeof *segs, 16);
-    grads       = (GpuAnimGrad *)mu_vm_arena_alloc(&r->scratch, MAX_RENDER_SHAPES * sizeof *grads, 16);
+    leaf_cap    = MU_MIN(MU_MAX(scene->mob_used + 1u, 64u), (uint32_t)MAX_RENDER_SHAPES);
+    surf_cap    = MU_MIN(leaf_cap, 2048u);
+    leaves      = (VisibleLeaf *)mu_vm_arena_alloc(&r->scratch, leaf_cap * sizeof *leaves, 16);
+    surf_leaves = (VisibleLeaf *)mu_vm_arena_alloc(&r->scratch, surf_cap * sizeof *surf_leaves, 16);
 
     anim__sync_world_mats(scene);
     anim_camera_view_proj(cam, aspect, vp_mat, view_mat);
@@ -924,13 +933,25 @@ static void render_scene_camera_to_hdr(AnimRenderer *r, AnimScene *scene, const 
         hud_ref_dist   = (hud_cam.frame_height * 0.5f) / tanf(0.5f * hfov_rad);
     }
 
-    for (i = 1u; i < scene->mob_cap; ++i)
+    for (i = 1u; i < scene->mob_used && i < scene->mob_cap; ++i)
     {
         if (scene->hot[i].alive && scene->hot[i].parent == 0u && scene->hot[i].in_scene)
             collect_visible_node(scene, i, true, 1.0f, view_mat,
-                                 leaves, &leaf_count, MAX_RENDER_SHAPES,
-                                 surf_leaves, &surf_count, 2048u);
+                                 leaves, &leaf_count, leaf_cap,
+                                 surf_leaves, &surf_count, surf_cap);
     }
+    if (leaf_count >= MAX_RENDER_SHAPES)
+        anim__set_error("anim_render: reached MAX_RENDER_SHAPES (%u)", MAX_RENDER_SHAPES);
+
+    shape_cap = MU_MIN(MU_MAX(leaf_count * 2u + 16u, 64u), (uint32_t)MAX_RENDER_SHAPES);
+    grad_cap  = shape_cap;
+    sort_keys = (float *)mu_vm_arena_alloc(&r->scratch, MU_MAX(leaf_count, 1u) * sizeof *sort_keys, 16);
+    sort_idx  = (uint32_t *)mu_vm_arena_alloc(&r->scratch, MU_MAX(leaf_count, 1u) * sizeof *sort_idx, 16);
+    bands     = (GpuAnimBand *)mu_vm_arena_alloc(&r->scratch, MAX_RENDER_BANDS * sizeof *bands, 16);
+    bg_bands  = (GpuAnimBand *)mu_vm_arena_alloc(&r->scratch, MAX_RENDER_BANDS * sizeof *bg_bands, 16);
+    shapes    = (GpuAnimShape *)mu_vm_arena_alloc(&r->scratch, shape_cap * sizeof *shapes, 16);
+    segs      = (GpuAnimQuadSeg *)mu_vm_arena_alloc(&r->scratch, MAX_RENDER_SEGS * sizeof *segs, 16);
+    grads     = (GpuAnimGrad *)mu_vm_arena_alloc(&r->scratch, grad_cap * sizeof *grads, 16);
 
     /* Prepare 3D lit surfaces */
     if (surf_count > 0u)
@@ -1035,8 +1056,17 @@ static void render_scene_camera_to_hdr(AnimRenderer *r, AnimScene *scene, const 
         if (pass_kind == 2u && is_inset)
             continue;
 
-        for (i = 0u; i < leaf_count && shape_count < MAX_RENDER_SHAPES; ++i)
+        for (i = 0u; i < leaf_count; ++i)
         {
+            if (shape_count >= shape_cap)
+            {
+                if (!shape_err)
+                {
+                    shape_err = true;
+                    anim__set_error("anim_render: exceeded MAX_RENDER_SHAPES (%u)", MAX_RENDER_SHAPES);
+                }
+                break;
+            }
             const VisibleLeaf *lf         = &leaves[sort_idx[i]];
             const VMobHot     *hm         = &scene->hot[lf->mob_idx];
             const VMobCold    *cm         = &scene->cold[lf->mob_idx];
@@ -1057,13 +1087,21 @@ static void render_scene_camera_to_hdr(AnimRenderer *r, AnimScene *scene, const 
 
             if (hm->parent != grp_parent)
             {
-                if (bg_band_cnt > 0u && band_count + bg_band_cnt <= MAX_RENDER_BANDS)
+                if (bg_band_cnt > 0u)
                 {
-                    uint32_t fg_cnt = band_count - grp_b_start;
-                    if (fg_cnt > 0u)
-                        memmove(&bands[grp_b_start + bg_band_cnt], &bands[grp_b_start], (size_t)fg_cnt * sizeof(GpuAnimBand));
-                    memcpy(&bands[grp_b_start], bg_bands, (size_t)bg_band_cnt * sizeof(GpuAnimBand));
-                    band_count += bg_band_cnt;
+                    if (band_count + bg_band_cnt <= MAX_RENDER_BANDS)
+                    {
+                        uint32_t fg_cnt = band_count - grp_b_start;
+                        if (fg_cnt > 0u)
+                            memmove(&bands[grp_b_start + bg_band_cnt], &bands[grp_b_start], (size_t)fg_cnt * sizeof(GpuAnimBand));
+                        memcpy(&bands[grp_b_start], bg_bands, (size_t)bg_band_cnt * sizeof(GpuAnimBand));
+                        band_count += bg_band_cnt;
+                    }
+                    else if (!band_err)
+                    {
+                        band_err = true;
+                        anim__set_error("anim_render: exceeded MAX_RENDER_BANDS (%u)", MAX_RENDER_BANDS);
+                    }
                 }
                 grp_b_start = band_count;
                 grp_parent  = hm->parent;
@@ -1292,7 +1330,7 @@ static void render_scene_camera_to_hdr(AnimRenderer *r, AnimScene *scene, const 
                 }
             }
 
-            if (has_bg_st && shape_count + 1u < MAX_RENDER_SHAPES)
+            if (has_bg_st && shape_count + 1u < shape_cap)
             {
                 uint32_t      bg_shape_idx = shape_count++;
                 GpuAnimShape *bgs          = &shapes[bg_shape_idx];
@@ -1361,20 +1399,28 @@ static void render_scene_camera_to_hdr(AnimRenderer *r, AnimScene *scene, const 
                 gs->grad_params[0] = g0_px[0]; gs->grad_params[1] = g0_px[1];
                 gs->grad_params[2] = (cm->fill_grad_mode == 1u) ? g1_px[0] : g_rad_px;
                 gs->grad_params[3] = (cm->fill_grad_mode == 1u) ? g1_px[1] : 0.0f;
-                if (cm->fill_grad_stop_count >= 2u && grad_count < MAX_RENDER_SHAPES)
+                if (cm->fill_grad_stop_count >= 2u)
                 {
-                    GpuAnimGrad *gg = &grads[grad_count++];
-                    uint32_t     st;
-                    memset(gg, 0, sizeof *gg);
-                    gg->meta[0] = cm->fill_grad_stop_count;
-                    for (st = 0u; st < cm->fill_grad_stop_count && st < 8u; ++st)
+                    if (grad_count < grad_cap)
                     {
-                        gg->stops[st][0] = cm->fill_grad_stops[st].r;
-                        gg->stops[st][1] = cm->fill_grad_stops[st].g;
-                        gg->stops[st][2] = cm->fill_grad_stops[st].b;
-                        gg->stops[st][3] = cm->fill_grad_stops[st].a * lf->eff_opacity;
+                        GpuAnimGrad *gg = &grads[grad_count++];
+                        uint32_t     st;
+                        memset(gg, 0, sizeof *gg);
+                        gg->meta[0] = cm->fill_grad_stop_count;
+                        for (st = 0u; st < cm->fill_grad_stop_count && st < 8u; ++st)
+                        {
+                            gg->stops[st][0] = cm->fill_grad_stops[st].r;
+                            gg->stops[st][1] = cm->fill_grad_stops[st].g;
+                            gg->stops[st][2] = cm->fill_grad_stops[st].b;
+                            gg->stops[st][3] = cm->fill_grad_stops[st].a * lf->eff_opacity;
+                        }
+                        gs->extra[0] = (float)grad_count;
                     }
-                    gs->extra[0] = (float)grad_count;
+                    else if (!grad_err)
+                    {
+                        grad_err = true;
+                        anim__set_error("anim_render: exceeded gradient capacity (%u)", grad_cap);
+                    }
                 }
             }
             else
@@ -1502,13 +1548,21 @@ static void render_scene_camera_to_hdr(AnimRenderer *r, AnimScene *scene, const 
             }
         }
 
-        if (bg_band_cnt > 0u && band_count + bg_band_cnt <= MAX_RENDER_BANDS)
+        if (bg_band_cnt > 0u)
         {
-            uint32_t fg_cnt = band_count - grp_b_start;
-            if (fg_cnt > 0u)
-                memmove(&bands[grp_b_start + bg_band_cnt], &bands[grp_b_start], (size_t)fg_cnt * sizeof(GpuAnimBand));
-            memcpy(&bands[grp_b_start], bg_bands, (size_t)bg_band_cnt * sizeof(GpuAnimBand));
-            band_count += bg_band_cnt;
+            if (band_count + bg_band_cnt <= MAX_RENDER_BANDS)
+            {
+                uint32_t fg_cnt = band_count - grp_b_start;
+                if (fg_cnt > 0u)
+                    memmove(&bands[grp_b_start + bg_band_cnt], &bands[grp_b_start], (size_t)fg_cnt * sizeof(GpuAnimBand));
+                memcpy(&bands[grp_b_start], bg_bands, (size_t)bg_band_cnt * sizeof(GpuAnimBand));
+                band_count += bg_band_cnt;
+            }
+            else if (!band_err)
+            {
+                band_err = true;
+                anim__set_error("anim_render: exceeded MAX_RENDER_BANDS (%u)", MAX_RENDER_BANDS);
+            }
             bg_band_cnt = 0u;
         }
 
@@ -1525,7 +1579,7 @@ static void render_scene_camera_to_hdr(AnimRenderer *r, AnimScene *scene, const 
         }
     }
 
-    if (is_inset && vp_border.a > 0.0f && shape_count < MAX_RENDER_SHAPES &&
+    if (is_inset && vp_border.a > 0.0f && shape_count < shape_cap &&
         seg_count + 4u <= MAX_RENDER_SEGS && band_count + 16u <= MAX_RENDER_BANDS)
     {
         uint32_t     bidx  = shape_count++;
@@ -1579,6 +1633,10 @@ static void render_scene_camera_to_hdr(AnimRenderer *r, AnimScene *scene, const 
         apush.bg_top[3]   = opts->transparent_bg ? 0.0f : scene->bg_top.a;
         apush.bg_bot[0]   = scene->bg_bot.r; apush.bg_bot[1] = scene->bg_bot.g; apush.bg_bot[2] = scene->bg_bot.b;
         apush.bg_bot[3]   = opts->transparent_bg ? 0.0f : scene->bg_bot.a;
+        apush.hud[0]      = (float)scene->bg_shader_mode;
+        apush.hud[1]      = scene->bg_shader_scale > 0.05f ? scene->bg_shader_scale : 1.0f;
+        apush.hud[2]      = scene->bg_shader_intensity;
+        apush.hud[3]      = scene->sim_time;
 
         if (surf_draw_n == 0u)
         {
@@ -1603,7 +1661,7 @@ static void render_scene_camera_to_hdr(AnimRenderer *r, AnimScene *scene, const 
         else
         {
             uint64_t  base_addr   = buffer_info(r->gpu, r_surf_verts.buffer).address + r_surf_verts.offset;
-            bool      has_lbuf    = (scene->light_count > 0u || scene->fog.enabled);
+            bool      has_lbuf    = (scene->light_count > 0u || scene->fog.enabled || scene->clip_plane_enabled);
             uint64_t  light_addr  = 0ull;
             Image    *draw_imgs   = (Image *)mu_vm_arena_alloc(&r->scratch, surf_draw_n * sizeof *draw_imgs, 8);
             uint32_t *draw_img_id = (uint32_t *)mu_vm_arena_alloc(&r->scratch, surf_draw_n * sizeof *draw_img_id, 4);
@@ -1649,6 +1707,20 @@ static void render_scene_camera_to_hdr(AnimRenderer *r, AnimScene *scene, const 
                     gl->fog_params[0] = scene->fog.start;
                     gl->fog_params[1] = scene->fog.end;
                     gl->fog_params[2] = scene->fog.exponential ? 2.0f : 1.0f;
+                }
+                if (scene->clip_plane_enabled)
+                {
+                    float nx = scene->clip_plane_normal.x;
+                    float ny = scene->clip_plane_normal.y;
+                    float nz = scene->clip_plane_normal.z;
+                    float nl = sqrtf(nx * nx + ny * ny + nz * nz);
+                    if (nl > 1e-5f)
+                    {
+                        gl->clip_plane[0] = nx / nl;
+                        gl->clip_plane[1] = ny / nl;
+                        gl->clip_plane[2] = nz / nl;
+                        gl->clip_plane[3] = scene->clip_plane_offset;
+                    }
                 }
                 light_addr = buffer_info(r->gpu, r_light.buffer).address + r_light.offset;
             }
@@ -2118,6 +2190,24 @@ static void render_bloom_and_composite(AnimRenderer *r, const AnimScene *scene, 
     ppush.dof[1]    = opts->dof_focus_dist > 0.05f ? opts->dof_focus_dist : 8.0f;
     ppush.dof[2]    = opts->dof_focus_range > 0.05f ? opts->dof_focus_range : 1.5f;
     ppush.dof[3]    = scene ? scene->camera.ortho_blend : 0.0f;
+    if (scene && scene->spotlight_enable && scene->spotlight_radius > 0.01f)
+    {
+        float    mvp[16], vw[16], px[2] = { 0.5f * (float)r->width, 0.5f * (float)r->height };
+        float    aspect = (float)r->width / MU_MAX((float)r->height, 1.0f);
+        float    fh     = scene->camera.frame_height / MU_MAX(scene->camera.zoom, 0.05f);
+        anim_camera_view_proj(&scene->camera, aspect, mvp, vw);
+        project_world_to_px_rect(mvp, vw, scene->spotlight_center, 0.0f, 0.0f, (float)r->width, (float)r->height, px, NULL);
+        ppush.spotlight[0] = px[0] / MU_MAX((float)r->width, 1.0f);
+        ppush.spotlight[1] = px[1] / MU_MAX((float)r->height, 1.0f);
+        ppush.spotlight[2] = scene->spotlight_radius / MU_MAX(fh, 0.1f);
+        ppush.spotlight[3] = scene->spotlight_magnify
+                             ? -MU_MAX(scene->spotlight_dim_or_mag, 1.15f)
+                             : MU_CLAMP(scene->spotlight_dim_or_mag, 0.0f, 1.0f);
+    }
+    else
+    {
+        ppush.spotlight[0] = ppush.spotlight[1] = ppush.spotlight[2] = ppush.spotlight[3] = 0.0f;
+    }
 
     {
         bool use_dof = opts->dof_aperture_px > 0.01f;
@@ -2247,6 +2337,181 @@ bool anim_export_png(AnimRenderer *r, AnimScene *scene, const AnimRenderOpts *op
     return ok != 0;
 }
 
+/* Tiny 3x5 bitmap glyphs for contact-sheet timestamp badges (digits, '.', 't', '=', 's', ':'). */
+static void sheet_draw_char(uint8_t *img, uint32_t iw, uint32_t ih, int x0, int y0, char ch, uint32_t scale)
+{
+    uint16_t bits = 0u;
+    int gx, gy;
+    switch (ch)
+    {
+        case '0': bits = 0x7B6Fu; break;
+        case '1': bits = 0x2492u; break;
+        case '2': bits = 0x73E7u; break;
+        case '3': bits = 0x79E7u; break;
+        case '4': bits = 0x49EDu; break;
+        case '5': bits = 0x79CFu; break;
+        case '6': bits = 0x7BCFu; break;
+        case '7': bits = 0x4927u; break;
+        case '8': bits = 0x7BEFu; break;
+        case '9': bits = 0x79EFu; break;
+        case '.': bits = 0x2000u; break;
+        case 's': bits = 0x79CFu; break;
+        case 't': bits = 0x24B2u; break;
+        case '=': bits = 0x0E38u; break;
+        default:  bits = 0u;      break;
+    }
+    for (gy = 0; gy < 5; ++gy)
+    {
+        for (gx = 0; gx < 3; ++gx)
+        {
+            if ((bits & (1u << (gy * 3 + gx))) != 0u)
+            {
+                uint32_t sy, sx;
+                for (sy = 0u; sy < scale; ++sy)
+                {
+                    for (sx = 0u; sx < scale; ++sx)
+                    {
+                        int px = x0 + gx * (int)scale + (int)sx;
+                        int py = y0 + gy * (int)scale + (int)sy;
+                        if (px >= 0 && py >= 0 && (uint32_t)px < iw && (uint32_t)py < ih)
+                        {
+                            uint8_t *p = img + ((size_t)py * iw + (size_t)px) * 4u;
+                            p[0] = 255u; p[1] = 255u; p[2] = 255u; p[3] = 255u;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+uint64_t anim_frame_hash(AnimRenderer *r, AnimTimeline *tl, AnimScene *scene, const AnimRenderOpts *opts, float time_sec)
+{
+    size_t    bytes  = (size_t)r->width * r->height * 4u;
+    uint8_t  *pixels = (uint8_t *)malloc(bytes);
+    Readback *rb;
+    uint64_t  h = 14695981039346656037ull;
+    size_t    i;
+
+    if (!pixels)
+        return 0u;
+    if (tl)
+        anim_seek(tl, scene, time_sec);
+    if (!frame_begin(r->gpu))
+    {
+        free(pixels);
+        return 0u;
+    }
+    anim_render_to_image(r, scene, opts, r->shot);
+    frame_end(r->gpu);
+
+    rb = readback_image(r->gpu, SUB(r->shot), (DataSpan){ pixels, (uint32_t)bytes });
+    readback_ready(r->gpu, rb, true);
+    readback_release(r->gpu, rb);
+
+    for (i = 0u; i < bytes; ++i)
+    {
+        h ^= (uint64_t)pixels[i];
+        h *= 1099511628211ull;
+    }
+    free(pixels);
+    return h;
+}
+
+bool anim_export_contact_sheet(AnimRenderer *r, AnimTimeline *tl, AnimScene *scene, const AnimRenderOpts *opts,
+                               uint32_t cols, uint32_t rows, const char *png_path)
+{
+    uint32_t  c = cols ? cols : 4u;
+    uint32_t  rw = rows ? rows : 3u;
+    uint32_t  n = c * rw;
+    uint32_t  tw = MU_MAX(r->width / c, 64u);
+    uint32_t  th = MU_MAX(r->height / rw, 36u);
+    uint32_t  sw = c * tw;
+    uint32_t  sh = rw * th;
+    size_t    fbytes = (size_t)r->width * r->height * 4u;
+    uint8_t  *frame  = (uint8_t *)malloc(fbytes);
+    uint8_t  *sheet  = (uint8_t *)calloc((size_t)sw * sh * 4u, 1u);
+    float     dur    = tl ? anim_timeline_duration(tl) : 0.0f;
+    uint32_t  i;
+    int       ok;
+
+    if (!frame || !sheet)
+    {
+        free(frame);
+        free(sheet);
+        return false;
+    }
+    for (i = 0u; i < n; ++i)
+    {
+        float     t   = (n > 1u) ? (dur * ((float)i / (float)(n - 1u))) : 0.0f;
+        uint32_t  col = i % c;
+        uint32_t  row = i / c;
+        uint32_t  ox  = col * tw;
+        uint32_t  oy  = row * th;
+        uint32_t  x, y;
+        Readback *rb;
+        char      badge[32];
+        size_t    blen, bi;
+        int       bx, by, bw, bh;
+
+        if (tl)
+            anim_seek(tl, scene, t);
+        if (!frame_begin(r->gpu))
+            continue;
+        anim_render_to_image(r, scene, opts, r->shot);
+        frame_end(r->gpu);
+
+        rb = readback_image(r->gpu, SUB(r->shot), (DataSpan){ frame, (uint32_t)fbytes });
+        readback_ready(r->gpu, rb, true);
+        readback_release(r->gpu, rb);
+
+        for (y = 0u; y < th; ++y)
+        {
+            uint32_t sy = (uint32_t)((uint64_t)y * r->height / th);
+            for (x = 0u; x < tw; ++x)
+            {
+                uint32_t sx = (uint32_t)((uint64_t)x * r->width / tw);
+                const uint8_t *src = frame + ((size_t)sy * r->width + (size_t)sx) * 4u;
+                uint8_t       *dst = sheet + ((size_t)(oy + y) * sw + (size_t)(ox + x)) * 4u;
+                dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = 255u;
+            }
+        }
+        /* Thin cell border */
+        for (x = 0u; x < tw; ++x)
+        {
+            uint8_t *p = sheet + ((size_t)oy * sw + (size_t)(ox + x)) * 4u;
+            p[0] = 60u; p[1] = 70u; p[2] = 90u; p[3] = 255u;
+        }
+        for (y = 0u; y < th; ++y)
+        {
+            uint8_t *p = sheet + ((size_t)(oy + y) * sw + (size_t)ox) * 4u;
+            p[0] = 60u; p[1] = 70u; p[2] = 90u; p[3] = 255u;
+        }
+        /* Timestamp badge */
+        snprintf(badge, sizeof badge, "t=%.2fs", (double)t);
+        blen = strlen(badge);
+        bw   = (int)blen * 8 + 8;
+        bh   = 16;
+        bx   = (int)ox + 4;
+        by   = (int)oy + 4;
+        for (y = 0u; y < (uint32_t)bh && by + (int)y < (int)sh; ++y)
+        {
+            for (x = 0u; x < (uint32_t)bw && bx + (int)x < (int)sw; ++x)
+            {
+                uint8_t *p = sheet + ((size_t)(by + (int)y) * sw + (size_t)(bx + (int)x)) * 4u;
+                p[0] = 10u; p[1] = 12u; p[2] = 18u; p[3] = 255u;
+            }
+        }
+        for (bi = 0u; bi < blen; ++bi)
+            sheet_draw_char(sheet, sw, sh, bx + 4 + (int)bi * 8, by + 3, badge[bi], 2u);
+    }
+
+    ok = stbi_write_png(png_path, (int)sw, (int)sh, 4, sheet, (int)sw * 4);
+    free(frame);
+    free(sheet);
+    return ok != 0;
+}
+
 static bool ends_with_ci(const char *s, const char *ext)
 {
     size_t sl, el, i;
@@ -2263,6 +2528,54 @@ static bool ends_with_ci(const char *s, const char *ext)
     return true;
 }
 
+static FILE *spawn_argv_write_pipe(char *const argv[], pid_t *out_pid)
+{
+    int   pfd[2];
+    pid_t pid;
+    FILE *fp;
+
+    if (pipe(pfd) != 0)
+        return NULL;
+    pid = fork();
+    if (pid < 0)
+    {
+        close(pfd[0]);
+        close(pfd[1]);
+        return NULL;
+    }
+    if (pid == 0)
+    {
+        close(pfd[1]);
+        if (dup2(pfd[0], STDIN_FILENO) < 0)
+            _exit(127);
+        close(pfd[0]);
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    close(pfd[0]);
+    fp = fdopen(pfd[1], "w");
+    if (!fp)
+    {
+        int status = 0;
+        close(pfd[1]);
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        return NULL;
+    }
+    *out_pid = pid;
+    return fp;
+}
+
+static bool wait_child_ok(pid_t pid)
+{
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0)
+    {
+        if (errno != EINTR)
+            return false;
+    }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
 static bool export_video_range(AnimRenderer *r, AnimTimeline *tl, AnimScene *scene, const AnimRenderOpts *opts,
                                const char *out_path, const char *audio_wav_path, float t_start, float t_end)
 {
@@ -2273,82 +2586,134 @@ static bool export_video_range(AnimRenderer *r, AnimTimeline *tl, AnimScene *sce
     size_t     frame_bytes  = (size_t)r->width * r->height * 4u;
     uint8_t   *rings[3]     = { NULL, NULL, NULL };
     Readback  *rbs[3]       = { NULL, NULL, NULL };
-    char       cmd[1536];
-    FILE      *pipe;
+    char       size_arg[64];
+    char       fps_arg[32];
+    char      *argv[32];
+    int        argc         = 0;
+    pid_t      child_pid    = -1;
+    FILE      *pipe         = NULL;
     uint32_t   f;
+    bool       io_ok        = true;
+    bool       child_ok     = false;
+    bool       has_audio    = (audio_wav_path && audio_wav_path[0] != '\0');
     bool       is_webm      = ends_with_ci(out_path, ".webm");
     bool       is_mov       = ends_with_ci(out_path, ".mov");
     bool       is_gif       = ends_with_ci(out_path, ".gif");
 
+    snprintf(size_arg, sizeof size_arg, "%ux%u", r->width, r->height);
+    snprintf(fps_arg, sizeof fps_arg, "%u", fps);
+
+    argv[argc++] = (char *)"ffmpeg";
+    argv[argc++] = (char *)"-y";
+    argv[argc++] = (char *)"-loglevel";
+    argv[argc++] = (char *)"error";
+    argv[argc++] = (char *)"-f";
+    argv[argc++] = (char *)"rawvideo";
+    argv[argc++] = (char *)"-pix_fmt";
+    argv[argc++] = (char *)"rgba";
+    argv[argc++] = (char *)"-s";
+    argv[argc++] = size_arg;
+    argv[argc++] = (char *)"-r";
+    argv[argc++] = fps_arg;
+    argv[argc++] = (char *)"-i";
+    argv[argc++] = (char *)"-";
+
     if (is_gif)
     {
-        if (opts->transparent_bg)
-        {
-            snprintf(cmd, sizeof cmd,
-                     "ffmpeg -y -loglevel error -f rawvideo -pix_fmt rgba -s %ux%u -r %u -i - "
-                     "-vf \"split[s0][s1];[s0]palettegen=reserve_transparent=1:stats_mode=diff[p];[s1][p]paletteuse=alpha_threshold=128\" \"%s\"",
-                     r->width, r->height, fps, out_path);
-        }
-        else
-        {
-            snprintf(cmd, sizeof cmd,
-                     "ffmpeg -y -loglevel error -f rawvideo -pix_fmt rgba -s %ux%u -r %u -i - "
-                     "-vf \"split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3\" \"%s\"",
-                     r->width, r->height, fps, out_path);
-        }
+        argv[argc++] = (char *)"-vf";
+        argv[argc++] = opts->transparent_bg
+            ? (char *)"split[s0][s1];[s0]palettegen=reserve_transparent=1:stats_mode=diff[p];[s1][p]paletteuse=alpha_threshold=128"
+            : (char *)"split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3";
     }
     else if (is_webm)
     {
-        const char *vpix = opts->transparent_bg ? "yuva420p" : "yuv420p";
-        if (audio_wav_path && audio_wav_path[0])
-            snprintf(cmd, sizeof cmd,
-                     "ffmpeg -y -loglevel error -f rawvideo -pix_fmt rgba -s %ux%u -r %u -i - "
-                     "-i \"%s\" -c:v libvpx-vp9 -pix_fmt %s -crf 24 -b:v 0 -c:a libopus -shortest \"%s\"",
-                     r->width, r->height, fps, audio_wav_path, vpix, out_path);
-        else
-            snprintf(cmd, sizeof cmd,
-                     "ffmpeg -y -loglevel error -f rawvideo -pix_fmt rgba -s %ux%u -r %u -i - "
-                     "-c:v libvpx-vp9 -pix_fmt %s -crf 24 -b:v 0 \"%s\"",
-                     r->width, r->height, fps, vpix, out_path);
+        if (has_audio)
+        {
+            argv[argc++] = (char *)"-i";
+            argv[argc++] = (char *)audio_wav_path;
+        }
+        argv[argc++] = (char *)"-c:v";
+        argv[argc++] = (char *)"libvpx-vp9";
+        argv[argc++] = (char *)"-pix_fmt";
+        argv[argc++] = opts->transparent_bg ? (char *)"yuva420p" : (char *)"yuv420p";
+        argv[argc++] = (char *)"-crf";
+        argv[argc++] = (char *)"24";
+        argv[argc++] = (char *)"-b:v";
+        argv[argc++] = (char *)"0";
+        if (has_audio)
+        {
+            argv[argc++] = (char *)"-c:a";
+            argv[argc++] = (char *)"libopus";
+            argv[argc++] = (char *)"-shortest";
+        }
     }
     else if (is_mov && opts->transparent_bg)
     {
-        if (audio_wav_path && audio_wav_path[0])
-            snprintf(cmd, sizeof cmd,
-                     "ffmpeg -y -loglevel error -f rawvideo -pix_fmt rgba -s %ux%u -r %u -i - "
-                     "-i \"%s\" -c:v prores_ks -profile:v 4444 -pix_fmt yuva444p10le -c:a pcm_s16le -shortest \"%s\"",
-                     r->width, r->height, fps, audio_wav_path, out_path);
-        else
-            snprintf(cmd, sizeof cmd,
-                     "ffmpeg -y -loglevel error -f rawvideo -pix_fmt rgba -s %ux%u -r %u -i - "
-                     "-c:v prores_ks -profile:v 4444 -pix_fmt yuva444p10le \"%s\"",
-                     r->width, r->height, fps, out_path);
-    }
-    else if (audio_wav_path && audio_wav_path[0])
-    {
-        snprintf(cmd, sizeof cmd,
-                 "ffmpeg -y -loglevel error -f rawvideo -pix_fmt rgba -s %ux%u -r %u -i - "
-                 "-i \"%s\" -c:v libx264 -pix_fmt yuv420p -crf 17 -preset fast -c:a aac -shortest \"%s\"",
-                 r->width, r->height, fps, audio_wav_path, out_path);
+        if (has_audio)
+        {
+            argv[argc++] = (char *)"-i";
+            argv[argc++] = (char *)audio_wav_path;
+        }
+        argv[argc++] = (char *)"-c:v";
+        argv[argc++] = (char *)"prores_ks";
+        argv[argc++] = (char *)"-profile:v";
+        argv[argc++] = (char *)"4444";
+        argv[argc++] = (char *)"-pix_fmt";
+        argv[argc++] = (char *)"yuva444p10le";
+        if (has_audio)
+        {
+            argv[argc++] = (char *)"-c:a";
+            argv[argc++] = (char *)"pcm_s16le";
+            argv[argc++] = (char *)"-shortest";
+        }
     }
     else
     {
-        snprintf(cmd, sizeof cmd,
-                 "ffmpeg -y -loglevel error -f rawvideo -pix_fmt rgba -s %ux%u -r %u -i - "
-                 "-c:v libx264 -pix_fmt yuv420p -crf 17 -preset fast \"%s\"",
-                 r->width, r->height, fps, out_path);
+        if (has_audio)
+        {
+            argv[argc++] = (char *)"-i";
+            argv[argc++] = (char *)audio_wav_path;
+        }
+        argv[argc++] = (char *)"-c:v";
+        argv[argc++] = (char *)"libx264";
+        argv[argc++] = (char *)"-pix_fmt";
+        argv[argc++] = (char *)"yuv420p";
+        argv[argc++] = (char *)"-crf";
+        argv[argc++] = (char *)"17";
+        argv[argc++] = (char *)"-preset";
+        argv[argc++] = (char *)"fast";
+        if (has_audio)
+        {
+            argv[argc++] = (char *)"-c:a";
+            argv[argc++] = (char *)"aac";
+            argv[argc++] = (char *)"-shortest";
+        }
     }
-
-    pipe = popen(cmd, "w");
-    if (!pipe)
-    {
-        anim__set_error("anim_export_video: failed to open ffmpeg pipe");
-        log_error("anim_export_video: failed to open ffmpeg pipe");
-        return false;
-    }
+    argv[argc++] = (char *)out_path;
+    argv[argc]   = NULL;
 
     for (f = 0u; f < 3u; ++f)
+    {
         rings[f] = (uint8_t *)malloc(frame_bytes);
+        if (!rings[f])
+        {
+            uint32_t j;
+            for (j = 0u; j < f; ++j)
+                free(rings[j]);
+            anim__set_error("anim_export_video: out of memory allocating frame ring buffers");
+            return false;
+        }
+    }
+
+    pipe = spawn_argv_write_pipe(argv, &child_pid);
+    if (!pipe)
+    {
+        for (f = 0u; f < 3u; ++f)
+            free(rings[f]);
+        anim__set_error("anim_export_video: failed to launch ffmpeg");
+        log_error("anim_export_video: failed to launch ffmpeg");
+        return false;
+    }
 
     for (f = 0u; f < total_frames; ++f)
     {
@@ -2361,7 +2726,10 @@ static bool export_video_range(AnimRenderer *r, AnimTimeline *tl, AnimScene *sce
             readback_release(r->gpu, rbs[slot]);
             rbs[slot] = NULL;
             if (fwrite(rings[slot], 1u, frame_bytes, pipe) != frame_bytes)
+            {
+                io_ok = false;
                 break;
+            }
         }
 
         if (opts->motion_blur_samples > 1u)
@@ -2379,22 +2747,33 @@ static bool export_video_range(AnimRenderer *r, AnimTimeline *tl, AnimScene *sce
         rbs[slot] = readback_image(r->gpu, SUB(r->shot), (DataSpan){ rings[slot], (uint32_t)frame_bytes });
     }
 
-    for (f = (total_frames > 3u ? total_frames - 3u : 0u); f < total_frames; ++f)
+    for (f = 0u; f < 3u; ++f)
     {
-        uint32_t slot = f % 3u;
+        uint32_t slot = (total_frames + f) % 3u;
         if (rbs[slot])
         {
             readback_ready(r->gpu, rbs[slot], true);
             readback_release(r->gpu, rbs[slot]);
             rbs[slot] = NULL;
-            fwrite(rings[slot], 1u, frame_bytes, pipe);
+            if (io_ok && fwrite(rings[slot], 1u, frame_bytes, pipe) != frame_bytes)
+                io_ok = false;
         }
     }
 
     for (f = 0u; f < 3u; ++f)
         free(rings[f]);
 
-    return pclose(pipe) == 0;
+    if (fflush(pipe) != 0 || ferror(pipe))
+        io_ok = false;
+    if (fclose(pipe) != 0)
+        io_ok = false;
+    child_ok = wait_child_ok(child_pid);
+    if (!io_ok || !child_ok)
+    {
+        anim__set_error("anim_export_video: ffmpeg write or exit failed");
+        return false;
+    }
+    return true;
 }
 
 bool anim_export_video(AnimRenderer *r, AnimTimeline *tl, AnimScene *scene, const AnimRenderOpts *opts,

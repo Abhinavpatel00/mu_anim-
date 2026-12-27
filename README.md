@@ -1,6 +1,6 @@
 # `mu_anim` — Production C11 + Vulkan + Slang Mathematical Animation Engine & `.anim` DSL
 
-`mu_anim` is a high-performance, beyond-Manim mathematical & technical animation engine written in strict C11 (`-std=c11 -Wall -Wextra -Werror -fno-strict-aliasing`) on top of `mu_new` (`vk.h`/`vk.c`, `platform.h`/`platform.c`) and `mu_lib`, with a unified Slang GPU shader (`shaders/anim.slang`), 11 precompiled SPIR-V binaries, a standalone embeddable `.anim` scripting DSL (`anim_script.h`/`anim_script.c` + `anim_dsl`), and a shippable static library (`libmu_anim.a` + `pkg-config`).
+`mu_anim` is a high-performance, beyond-Manim mathematical & technical animation engine written in strict C11 (`-std=c11 -Wall -Wextra -Werror -fno-strict-aliasing`) on top of `third_party/mugfx/desktop` (`vk.h`/`vk.c`, `platform.h`/`platform.c`) and `mu_lib`, with HarfBuzz text shaping, a unified Slang GPU shader (`shaders/anim.slang`), 11 precompiled SPIR-V binaries, a standalone embeddable `.anim` scripting DSL (`anim_script.h`/`anim_script.c` + `anim_dsl`), and a shippable static library (`libmu_anim.a` + `pkg-config`).
 
 ## Architecture & Capabilities
 
@@ -23,7 +23,7 @@
   - **Physics (`anim_phys_*`)**: built-in 4th-order Runge-Kutta integrator (`anim_phys_step_rk4`) & ODE trajectory curves (`anim_phys_trajectory`), live-updatable coiled springs (`anim_phys_spring` / `_set`), pendulums (`anim_phys_pendulum` / `_set`), free-body diagrams (`anim_phys_free_body`), waves (`anim_phys_wave` / `_set`), electrostatic point charges (`anim_phys_charge`) + RK2 electric field streamlines (`anim_phys_field_lines`), and thin-lens optics (`anim_phys_lens`, `anim_phys_ray_bundle`).
   - **Computer Science (`anim_cs_*`)**: index-labeled arrays (`anim_cs_array`), sorting bar charts (`anim_cs_bar_chart`), one-call arced swap animations (`anim_cs_swap_mobs`, `anim_cs_bar_swap`, `anim_anim_move_arc`), linked lists (`anim_cs_linked_list`), stacks & queues (`anim_cs_stack_queue`), heap-indexed binary trees (`anim_cs_binary_tree`), finite state machines with double-ring accepting states & curved/self-loop transitions (`anim_cs_fsm`), IEEE digital logic gates (`anim_cs_logic_gate`: `AND`/`OR`/`XOR`/`NOT`/`NAND`/`NOR`), color-coded binary bit registers (`anim_cs_bit_register`), and multi-layer neural networks (`anim_cs_neural_net`).
 - **`anim_svg.c`**:
-  - Cached `stb_truetype` UTF-8 text outlining (16-slot cache with graceful fallback and error diagnostics).
+  - Cached `stb_truetype` + **HarfBuzz** UTF-8 text shaping/outlining (mutex-protected growable font cache with graceful fallback and error diagnostics).
   - Two-pass SVG parser (`<defs>`/`<symbol>`/`<path>`/`<rect>`/`<circle>`/`<polygon>`/`<use>`, SVG elliptical arcs, transforms, `#0100XX` token group tags).
   - Typst (`typst compile --format svg`) and LaTeX (`latex` + `dvisvgm`) equation compilers with `{{token}}` isolation and CRC32C-checked `mu_save` disk caching under `.cache/mu_anim_tex/`.
 - **`anim_render.c` + `shaders/anim.slang`**:

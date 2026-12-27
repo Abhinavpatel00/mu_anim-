@@ -461,6 +461,11 @@ void       anim_scene_set_ambient_light(AnimScene *scene, AnimColor color, float
 void       anim_scene_set_fog(AnimScene *scene, const AnimFogDesc *fog);
 
 AnimCamera anim_camera_frame_mob(const AnimScene *scene, AnimId target, float padding, float aspect);
+AnimCamera anim_camera_frame_mobs(const AnimScene *scene, const AnimId *ids, uint32_t count, float padding, float aspect);
+void       anim_scene_save_shot(AnimScene *scene, const char *name, AnimCamera cam);
+bool       anim_scene_get_shot(const AnimScene *scene, const char *name, AnimCamera *out_cam);
+void       anim_scene_camera_follow(AnimScene *scene, AnimId target, float zoom, float smooth);
+void       anim_scene_camera_stop_follow(AnimScene *scene);
 void       anim_camera_move_to(AnimCamera *cam, AnimVec3 target);
 void       anim_scene_camera_save(AnimScene *scene);
 void       anim_scene_camera_restore(AnimScene *scene);
@@ -529,10 +534,84 @@ AnimId   anim_child_at(const AnimScene *scene, AnimId id, uint32_t idx);
 AnimId   anim_find_by_tag(const AnimScene *scene, AnimId root, const char *tag);
 
 /* Transforms & Manim-style layout */
+typedef struct AnimRect {
+    float x_min, y_min, x_max, y_max;
+} AnimRect;
+
+typedef enum AnimAnchor {
+    ANIM_ANCHOR_CENTER = 0,
+    ANIM_ANCHOR_TOP,
+    ANIM_ANCHOR_BOTTOM,
+    ANIM_ANCHOR_LEFT,
+    ANIM_ANCHOR_RIGHT,
+    ANIM_ANCHOR_TL,
+    ANIM_ANCHOR_TR,
+    ANIM_ANCHOR_BL,
+    ANIM_ANCHOR_BR
+} AnimAnchor;
+
+typedef enum AnimLayoutAlign {
+    ANIM_LAYOUT_ALIGN_START = 0,
+    ANIM_LAYOUT_ALIGN_CENTER,
+    ANIM_LAYOUT_ALIGN_END,
+    ANIM_LAYOUT_ALIGN_STRETCH
+} AnimLayoutAlign;
+
+typedef enum AnimJustify {
+    ANIM_JUSTIFY_START = 0,
+    ANIM_JUSTIFY_CENTER,
+    ANIM_JUSTIFY_END,
+    ANIM_JUSTIFY_SPACE_BETWEEN,
+    ANIM_JUSTIFY_SPACE_EVENLY
+} AnimJustify;
+
+typedef struct AnimLayoutOpts {
+    float       gap;
+    float       h_gap;
+    float       v_gap;
+    float       pad;
+    AnimLayoutAlign align;
+    AnimJustify justify;
+    bool        has_fit;
+    AnimRect    fit_rect;
+    bool        allow_upscale;
+} AnimLayoutOpts;
+
+typedef enum AnimLayoutIssueKind {
+    ANIM_LAYOUT_OVERLAP = 0,
+    ANIM_LAYOUT_OUT_OF_FRAME,
+    ANIM_LAYOUT_DEGENERATE
+} AnimLayoutIssueKind;
+
+typedef struct AnimLayoutIssue {
+    AnimLayoutIssueKind kind;
+    AnimId              a;
+    AnimId              b;
+    char                tag_a[ANIM_TAG_LEN];
+    char                tag_b[ANIM_TAG_LEN];
+    float               amount;
+    AnimRect            rect;
+} AnimLayoutIssue;
+
+typedef struct AnimLayoutReport {
+    uint32_t         issue_count;
+    uint32_t         overlap_count;
+    uint32_t         out_of_frame_count;
+    uint32_t         degenerate_count;
+    uint32_t         checked_count;
+    AnimLayoutIssue *issues;
+} AnimLayoutReport;
+
+void     anim_scene_set_aspect(AnimScene *scene, float aspect);
+float    anim_scene_aspect(const AnimScene *scene);
+AnimRect anim_scene_frame_rect(const AnimScene *scene, float margin);
+AnimRect anim_scene_region(const AnimScene *scene, const char *name, float margin);
+
 AnimVec3 anim_pos(const AnimScene *scene, AnimId id);
 void     anim_set_pos(AnimScene *scene, AnimId id, AnimVec3 pos);
 void     anim_bbox_world(const AnimScene *scene, AnimId id, AnimVec3 *out_min, AnimVec3 *out_max);
 AnimVec3 anim_center(const AnimScene *scene, AnimId id);
+AnimVec3 anim_anchor(const AnimScene *scene, AnimId id, AnimAnchor anchor);
 float    anim_width(const AnimScene *scene, AnimId id);
 float    anim_height(const AnimScene *scene, AnimId id);
 
@@ -545,10 +624,27 @@ void anim_scale_to_height(AnimScene *scene, AnimId id, float height);
 void anim_rotate(AnimScene *scene, AnimId id, float angle_rad, AnimVec3 axis);
 void anim_next_to(AnimScene *scene, AnimId id, AnimId ref, AnimVec3 dir, float buff);
 void anim_align_to(AnimScene *scene, AnimId id, AnimId ref, AnimVec3 dir);
+void anim_place_anchor(AnimScene *scene, AnimId id, AnimAnchor my_anchor, AnimId ref, AnimAnchor ref_anchor, AnimVec3 offset);
+void anim_pin_anchor(AnimScene *scene, AnimId id, AnimAnchor my_anchor, AnimId ref, AnimAnchor ref_anchor, AnimVec3 offset);
+void anim_fit_in_rect(AnimScene *scene, AnimId id, AnimRect rect, float pad, bool allow_upscale);
+void anim_fit_in_frame(AnimScene *scene, AnimId id, float margin, bool allow_upscale);
 void anim_arrange(AnimScene *scene, const AnimId *ids, uint32_t count, AnimVec3 dir, float buff);
 void anim_arrange_in_grid(AnimScene *scene, const AnimId *ids, uint32_t count, uint32_t rows, uint32_t cols, float h_buff, float v_buff);
+void anim_layout_row(AnimScene *scene, const AnimId *ids, uint32_t count, const AnimLayoutOpts *opts);
+void anim_layout_col(AnimScene *scene, const AnimId *ids, uint32_t count, const AnimLayoutOpts *opts);
+void anim_layout_stack(AnimScene *scene, const AnimId *ids, uint32_t count, const AnimLayoutOpts *opts);
+void anim_layout_grid(AnimScene *scene, const AnimId *ids, uint32_t count, uint32_t rows, uint32_t cols, const AnimLayoutOpts *opts);
+void anim_layout_split(AnimScene *scene, AnimId a, AnimId b, float ratio, float gap, bool vertical, float margin);
 void anim_to_edge(AnimScene *scene, AnimId id, AnimVec3 dir, float buff);
 void anim_to_corner(AnimScene *scene, AnimId id, AnimVec3 corner, float buff);
+
+AnimId anim_wrap_box(AnimScene *scene, AnimId target, float pad, float corner_radius, AnimColor fill, AnimColor stroke, float stroke_width);
+AnimId anim_line_between(AnimScene *scene, AnimId a, AnimId b, float buff, bool live);
+AnimId anim_arrow_between(AnimScene *scene, AnimId a, AnimId b, float buff, float tip_len, float tip_width, bool live);
+AnimId anim_callout_on(AnimScene *scene, AnimId target, AnimAnchor side, float dist, const char *label, const char *font_path, AnimColor accent_color, bool live);
+
+bool anim_layout_check(AnimScene *scene, float margin, AnimLayoutReport *out_report);
+void anim_layout_report_free(AnimLayoutReport *report);
 
 /* --------------------------------------------------------- standard library */
 
@@ -713,6 +809,44 @@ AnimId anim_paragraph(AnimScene *scene, const char *font_path, const char *utf8,
 AnimId anim_bulleted_list(AnimScene *scene, const char *font_path, const char *const *items, uint32_t count, float text_height, float line_spacing);
 AnimId anim_code(AnimScene *scene, const char *font_path, const char *code_utf8, float font_height, bool line_numbers);
 AnimId anim_code_highlight_line(AnimScene *scene, AnimId code_id, uint32_t line_1based, AnimColor highlight_color);
+AnimId anim_code_highlight_token(AnimScene *scene, AnimId code_id, uint32_t line_1based, uint32_t col_start, uint32_t col_end, AnimColor highlight_color);
+AnimId anim_code_diff(AnimScene *scene, const char *font_path, const char *old_code, const char *new_code, float font_height);
+AnimId anim_table_highlight_cell(AnimScene *scene, AnimId table_id, uint32_t row, uint32_t col, AnimColor color);
+
+typedef struct AnimFlowNode {
+    const char *label;
+    AnimColor   fill;
+    AnimColor   stroke;
+} AnimFlowNode;
+
+typedef struct AnimFlowEdge {
+    uint32_t    from;
+    uint32_t    to;
+    const char *label;
+    AnimColor   color;
+} AnimFlowEdge;
+
+typedef struct AnimSeqMessage {
+    uint32_t    from;
+    uint32_t    to;
+    const char *label;
+    AnimColor   color;
+} AnimSeqMessage;
+
+typedef struct AnimTimelineEvent {
+    const char *date_label;
+    const char *title;
+    AnimColor   color;
+} AnimTimelineEvent;
+
+AnimId anim_flowchart(AnimScene *scene, const AnimFlowNode *nodes, uint32_t node_count,
+                      const AnimFlowEdge *edges, uint32_t edge_count,
+                      bool horizontal, float h_gap, float v_gap, const char *font_path);
+AnimId anim_sequence_diagram(AnimScene *scene, const char *const *participants, uint32_t p_count,
+                             const AnimSeqMessage *msgs, uint32_t msg_count,
+                             float height, const char *font_path);
+AnimId anim_timeline_axis(AnimScene *scene, const AnimTimelineEvent *events, uint32_t count,
+                          float width, AnimColor accent, const char *font_path);
 AnimId anim_table(AnimScene *scene, const char *const *cells, uint32_t rows, uint32_t cols, const char *font_path, float cell_height, bool header_row);
 AnimId anim_table_cell(const AnimScene *scene, AnimId table_id, uint32_t row, uint32_t col);
 typedef enum AnimGraphLayoutKind {
@@ -957,6 +1091,10 @@ AnimSpec anim_anim_set_opacity(AnimId target, float opacity);
 AnimSpec anim_anim_tracker_to(AnimTrackerId tracker, float target_value);
 AnimSpec anim_anim_camera_to(AnimCamera cam);
 AnimSpec anim_anim_camera_frame(const AnimScene *scene, AnimId target, float padding, float aspect);
+AnimSpec anim_anim_camera_zoom_to(const AnimScene *scene, AnimId target, float padding);
+AnimSpec anim_anim_camera_frame_all(const AnimScene *scene, const AnimId *ids, uint32_t count, float padding);
+AnimSpec anim_anim_camera_pan_between(const AnimScene *scene, AnimId a, AnimId b, float padding);
+AnimSpec anim_anim_camera_to_shot(const AnimScene *scene, const char *name);
 AnimSpec anim_anim_follow_path(AnimId target, AnimId path_mob, bool rotate_along_tangent);
 AnimSpec anim_anim_dash_flow(AnimId target, float delta_offset_px);
 AnimSpec anim_anim_camera_orbit(float d_azimuth_rad, float d_elevation_rad, float zoom_mul);
@@ -1158,7 +1296,70 @@ AnimRenderer *anim_renderer_create(Gpu *gpu, uint32_t width, uint32_t height);
 void          anim_renderer_destroy(AnimRenderer *r);
 void          anim_render_to_frame(AnimRenderer *r, AnimScene *scene, const AnimRenderOpts *opts);
 void          anim_render_to_image(AnimRenderer *r, AnimScene *scene, const AnimRenderOpts *opts, Image dst);
+/* Audio / beat cues & SRT/VTT subtitles */
+typedef struct AnimCue {
+    char  name[ANIM_TAG_LEN];
+    float time_sec;
+    float end_sec;
+    char  text[256];
+} AnimCue;
+
+typedef struct AnimCueSheet {
+    AnimCue *cues;
+    uint32_t count;
+    uint32_t cap;
+} AnimCueSheet;
+
+bool   anim_cues_load_json(AnimCueSheet *out, const char *path);
+bool   anim_cues_detect_wav_beats(AnimCueSheet *out, const char *wav_path, float min_gap_sec, float threshold);
+float  anim_cues_find(const AnimCueSheet *cs, const char *name, float fallback);
+float  anim_cues_snap(const AnimCueSheet *cs, float time_sec, float tolerance);
+void   anim_cues_free(AnimCueSheet *cs);
+bool   anim_subtitles_load(AnimCueSheet *out, const char *path);
+bool   anim_subtitles_write_srt(const AnimCueSheet *cs, const char *path);
+bool   anim_subtitles_write_vtt(const AnimCueSheet *cs, const char *path);
+AnimId anim_subtitle_overlay(AnimScene *scene, const AnimCueSheet *cs, const char *font_path, float font_height, float bottom_margin);
+
+/* Batch 3: shader background, spotlight/lens magnifier, masking, motion trails,
+ * 3D clip plane/labels/vector-fields/streamlines, CSV chart race, matrix mul viz */
+typedef enum AnimBgShaderMode {
+    ANIM_BG_GRADIENT = 0,
+    ANIM_BG_AURORA,
+    ANIM_BG_GRID,
+    ANIM_BG_NEBULA,
+    ANIM_BG_STARS
+} AnimBgShaderMode;
+
+void   anim_scene_set_bg_shader(AnimScene *scene, AnimBgShaderMode mode, float intensity, float scale);
+void   anim_scene_set_spotlight(AnimScene *scene, bool enable, AnimVec3 center_world, float radius_world, float dim);
+void   anim_scene_set_lens_magnifier(AnimScene *scene, bool enable, AnimVec3 center_world, float radius_world, float zoom);
+void   anim_scene_set_clip_plane(AnimScene *scene, bool enable, AnimVec3 normal, AnimVec3 point_on_plane);
+AnimId anim_motion_trail(AnimScene *scene, AnimId target, uint32_t ghost_count, float opacity_decay, AnimColor tint);
+AnimId anim_mask_shape(AnimScene *scene, AnimId target, AnimId mask_mob, bool inverted);
+
+AnimId anim_label3d(AnimScene *scene, const char *text, const char *font_path, AnimVec3 world_pos, float height, AnimColor color);
+void   anim_camera_spline_fly(AnimScene *scene, const AnimVec3 *eyes, const AnimVec3 *targets, uint32_t count, float duration);
+
+typedef struct AnimChartData {
+    char    **labels;
+    char    **series;
+    float    *values; /* row-major: rows * cols (rows = timestamps, cols = series) */
+    uint32_t  rows;
+    uint32_t  cols;
+} AnimChartData;
+
+bool   anim_chart_load_csv(AnimChartData *out, const char *path);
+void   anim_chart_free(AnimChartData *data);
+AnimId anim_bar_chart_race(AnimScene *scene, const AnimChartData *data, const char *font_path,
+                           AnimRect rect, uint32_t max_bars, float duration);
+AnimId anim_matrix_mul_viz(AnimScene *scene, const float *A, const float *B,
+                           uint32_t rows_a, uint32_t cols_a, uint32_t cols_b,
+                           int hi_row, int hi_col, const char *font_path);
+
 bool          anim_export_png(AnimRenderer *r, AnimScene *scene, const AnimRenderOpts *opts, const char *path);
+bool          anim_export_contact_sheet(AnimRenderer *r, AnimTimeline *tl, AnimScene *scene, const AnimRenderOpts *opts,
+                                        uint32_t cols, uint32_t rows, const char *png_path);
+uint64_t      anim_frame_hash(AnimRenderer *r, AnimTimeline *tl, AnimScene *scene, const AnimRenderOpts *opts, float time_sec);
 bool          anim_export_video(AnimRenderer *r, AnimTimeline *tl, AnimScene *scene, const AnimRenderOpts *opts, const char *mp4_path, const char *audio_wav_path);
 bool          anim_export_gif(AnimRenderer *r, AnimTimeline *tl, AnimScene *scene, const AnimRenderOpts *opts, const char *gif_path);
 bool          anim_export_sections(AnimRenderer *r, AnimTimeline *tl, AnimScene *scene, const AnimRenderOpts *opts, const char *out_dir);

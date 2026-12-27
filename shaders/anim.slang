@@ -162,13 +162,14 @@ struct GpuLight
     float4 color_int; /* rgb = linear color, w = intensity                     */
 };
 
-/* 176 bytes: scene lighting + fog descriptor passed via BDA. */
+/* 192 bytes: scene lighting + fog + cross-section clip plane passed via BDA. */
 struct GpuSceneLighting
 {
     GpuLight lights[4];
     float4   ambient;    /* rgb = ambient linear color, w = light_count        */
     float4   fog_color;  /* rgb = fog linear color, w = fog_density            */
     float4   fog_params; /* x = start, y = end, z = mode (0=off,1=lin,2=exp2)  */
+    float4   clip_plane; /* xyz = unit normal, w = -dot(n,p0); len==0 => off   */
 };
 
 struct AnimPush
@@ -210,6 +211,7 @@ struct PostPush
     uint   linear_sampler;
     uint   depth_map;
     float4 dof;            /* x = aperture_px, y = focus_dist, z = focus_range, w = ortho_blend */
+    float4 spotlight;      /* xy = uv center, z = radius_uv (0=off), w = dim (neg => magnifier) */
 };
 [[vk::push_constant]] PostPush post_push;
 
@@ -378,12 +380,83 @@ ScreenVaryings vs_screen(uint vertex_id : SV_VertexID)
     return o;
 }
 
+float bg_hash(float2 p)
+{
+    p = frac(p * float2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return frac(p.x * p.y);
+}
+
+float bg_noise(float2 p)
+{
+    float2 i = floor(p);
+    float2 f = frac(p);
+    float2 u = f * f * (3.0 - 2.0 * f);
+    float a = bg_hash(i);
+    float b = bg_hash(i + float2(1.0, 0.0));
+    float c = bg_hash(i + float2(0.0, 1.0));
+    float d = bg_hash(i + float2(1.0, 1.0));
+    return lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y);
+}
+
+float bg_fbm(float2 p)
+{
+    float v = 0.0;
+    float a = 0.5;
+    for (int k = 0; k < 4; ++k)
+    {
+        v += a * bg_noise(p);
+        p = p * 2.03 + float2(17.1, 31.7);
+        a *= 0.5;
+    }
+    return v;
+}
+
 [shader("fragment")]
 float4 fs_bg(ScreenVaryings i) : SV_Target0
 {
-    float4 col = lerp(push.bg_top, push.bg_bot, i.uv.y);
-    float2 d   = i.uv - 0.5;
-    float  vig = 1.0 - dot(d, d) * 0.25;
+    float4 col  = lerp(push.bg_top, push.bg_bot, i.uv.y);
+    float2 d    = i.uv - 0.5;
+    float  vig  = 1.0 - dot(d, d) * 0.25;
+    int    mode = int(push.hud.x + 0.5);
+    float  scl  = max(push.hud.y, 0.25);
+    float  amt  = saturate(push.hud.z);
+    float  t    = push.hud.w;
+
+    if (mode == 1 && amt > 0.001) /* domain-warped aurora */
+    {
+        float2 p = d * float2(push.viewport.x / max(push.viewport.y, 1.0), 1.0) * (2.2 * scl);
+        float2 q = float2(bg_fbm(p + float2(0.0, t * 0.08)),
+                          bg_fbm(p + float2(5.2, 1.3 - t * 0.06)));
+        float  w = bg_fbm(p + 2.4 * q + float2(1.7, 9.2 + t * 0.04));
+        float3 aur = lerp(float3(0.04, 0.14, 0.30), float3(0.10, 0.62, 0.72), smoothstep(0.25, 0.78, w));
+        aur = lerp(aur, float3(0.38, 0.22, 0.68), smoothstep(0.55, 0.92, q.x));
+        col.rgb = lerp(col.rgb, col.rgb + aur * 0.45, amt);
+    }
+    else if (mode == 2 && amt > 0.001) /* subtle blueprint grid */
+    {
+        float2 asp = float2(push.viewport.x / max(push.viewport.y, 1.0), 1.0);
+        float2 gp  = i.uv * asp * (8.0 * scl);
+        float2 gf  = abs(frac(gp - 0.5) - 0.5) / max(fwidth(gp), float2(1e-4, 1e-4));
+        float  ln  = 1.0 - saturate(min(gf.x, gf.y));
+        col.rgb += float3(0.16, 0.32, 0.52) * (ln * 0.38 * amt);
+    }
+    else if (mode == 3 && amt > 0.001) /* nebula clouds */
+    {
+        float2 p = d * float2(push.viewport.x / max(push.viewport.y, 1.0), 1.0) * (3.0 * scl);
+        float  n = bg_fbm(p + float2(t * 0.05, -t * 0.03));
+        float  m = bg_fbm(p * 1.6 - float2(n * 1.4, t * 0.04));
+        float3 neb = lerp(float3(0.06, 0.03, 0.16), float3(0.55, 0.18, 0.46), smoothstep(0.35, 0.85, n * m * 1.9));
+        col.rgb += neb * (0.55 * amt);
+    }
+    else if (mode == 4 && amt > 0.001) /* crisp drifting starfield */
+    {
+        float2 sp = floor((i.uv + float2(t * 0.004, 0.0)) * float2(160.0, 90.0) * scl);
+        float  r  = bg_hash(sp);
+        float  tw = 0.65 + 0.35 * sin(t * 2.2 + r * 40.0);
+        if (r > 0.992)
+            col.rgb += float3(0.75, 0.85, 1.0) * (tw * amt);
+    }
     return float4(col.rgb * vig * col.a, col.a);
 }
 
@@ -405,6 +478,12 @@ SurfaceVaryings vs_surface3d(uint vertex_id : SV_VertexID)
 [shader("fragment")]
 float4 fs_surface3d(SurfaceVaryings i, bool is_front : SV_IsFrontFace) : SV_Target0
 {
+    if (surf_push.checker_uv.w > 0.5)
+    {
+        float4 cp = surf_push.lighting.clip_plane;
+        if (dot(cp.xyz, cp.xyz) > 0.25 && (dot(i.world_pos, cp.xyz) + cp.w) < 0.0)
+            discard;
+    }
     float3 N = normalize(i.world_norm);
     if (!is_front)
         N = -N;
@@ -858,8 +937,31 @@ float3 tonemap_aces(float3 x)
 float4 fs_composite(ScreenVaryings i) : SV_Target0
 {
     SamplerState lin = g_samplers[NonUniformResourceIndex(post_push.linear_sampler)];
-    float4       hdr = g_textures[NonUniformResourceIndex(post_push.color_map)].SampleLevel(lin, i.uv, 0.0);
-    float3       blm = g_textures[NonUniformResourceIndex(post_push.bloom_map)].SampleLevel(lin, i.uv, 0.0).rgb;
+    float2       sample_uv = i.uv;
+    float        spot_mul  = 1.0;
+    if (post_push.spotlight.z > 0.001)
+    {
+        float  asp  = post_push.texel.w / max(post_push.texel.z, 1e-6);
+        float2 dvec = i.uv - post_push.spotlight.xy;
+        float  dist = length(float2(dvec.x * asp, dvec.y));
+        float  r    = post_push.spotlight.z;
+        float  soft = max(r * 0.25, 0.01);
+        if (post_push.spotlight.w < 0.0) /* lens magnifier */
+        {
+            float mag = max(-post_push.spotlight.w, 1.05);
+            if (dist < r)
+                sample_uv = post_push.spotlight.xy + dvec / mag;
+        }
+        else /* spotlight cutout dim */
+        {
+            float k = smoothstep(r - soft, r + soft, dist);
+            spot_mul = lerp(1.0, saturate(1.0 - post_push.spotlight.w), k);
+        }
+    }
+    float4       hdr = g_textures[NonUniformResourceIndex(post_push.color_map)].SampleLevel(lin, sample_uv, 0.0);
+    float3       blm = g_textures[NonUniformResourceIndex(post_push.bloom_map)].SampleLevel(lin, sample_uv, 0.0).rgb;
+    hdr.rgb *= spot_mul;
+    blm     *= spot_mul;
     int          tm_mode = int(post_push.fx.z + 0.5);
     bool         literal = (tm_mode == 9); /* display-referred, identity grade */
 

@@ -2,13 +2,13 @@
 
 This file documents all vendored third-party code in `/home/user/mu_anim/third_party/` and any updates made relative to upstream commits.
 
-## 1. `third_party/mu_new`
+## 1. `third_party/mugfx`
 
-- **Upstream repository:** `https://github.com/Abhinavpatel00/mu_new`
+- **Upstream repository:** `https://github.com/Abhinavpatel00/mu_new` (vendored under `third_party/mugfx/`)
 - **Base commit:** `a79cc93` (`rm unnecessary files`)
-- **Modifications inside `third_party/mu_new`:**
-  - `external/mu_lib/` was updated to match `https://github.com/Abhinavpatel00/mu_lib-` at commit `2c3d175`, bringing in the full header-only C11 library (`mu_id_pool.h`, `mu_toposort.h`, `mu_save.h`, `mu_spline.h`, `mu_morph2d.h`, `mu_files.h`, `mu_thread.h`, `mu_shapes.h`, `mu_color.h`, `mu_math.h`, etc.) and `mu.c`.
-  - No edits were made to `third_party/mu_new/vk.h`, `third_party/mu_new/vk.c`, `third_party/mu_new/platform.h`, `third_party/mu_new/platform.c`, or `third_party/mu_new/external/mu_lib/`. `mu_anim` links `vk.c`, `platform.c`, `mu.c`, and GLFW directly from `third_party/mu_new`.
+- **Modifications inside `third_party/mugfx/desktop`:**
+  - `external/mu_lib/` matches `https://github.com/Abhinavpatel00/mu_lib-` at commit `2c3d175`, bringing in the full header-only C11 library (`mu_id_pool.h`, `mu_toposort.h`, `mu_save.h`, `mu_spline.h`, `mu_morph2d.h`, `mu_files.h`, `mu_thread.h`, `mu_shapes.h`, `mu_color.h`, `mu_math.h`, etc.) and `mu.c`.
+  - `mu_anim` links `vk.c`, `platform.c`, `mu.c`, and GLFW directly from `third_party/mugfx/desktop`.
 
 ## 2. `third_party/stb/`
 
@@ -21,4 +21,5 @@ This file documents all vendored third-party code in `/home/user/mu_anim/third_p
 - **Math typesetting backends (optional at runtime, cached with `mu_save` CRC32C):**
   - `typst` (`0.15.1`): Fast default backend for `anim_typst` / `anim_math_tex(..., ANIM_MATH_TYPST)`.
   - `latex` + `dvisvgm` (`3.4.4`): Classic LaTeX backend for `anim_latex` / `anim_math_tex(..., ANIM_MATH_LATEX)`.
-- **Video export (optional at runtime):** `ffmpeg` (`7.1.5`) invoked as a streaming child pipe for H.264/AAC `.mp4` export (`--video`).
+- **Video export (optional at runtime):** `ffmpeg` (`7.1.5`) invoked directly via `execvp` (no shell) for H.264/VP9/ProRes/GIF export (`--video`).
+- **Text shaping (system library):** `harfbuzz` linked via `pkg-config` (or `-lharfbuzz`) for GPOS kerning, mark positioning, and OpenType shaping in `anim_svg.c`.
